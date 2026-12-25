@@ -2,7 +2,7 @@
 
 > ℹ️ **Note from mstan:** This repo and I are now part of [RetroPortingToolkit](https://retroportingtoolkit.com/). I remain a primary maintainer of ndsrecomp alongside the team. [More info](https://1379.tech/forming-a-collective-retro-porting-toolkit/).
 
-> ## Status: very early pre-alpha (v0.6.10)
+> ## Status: very early pre-alpha (v0.6.11)
 >
 > This is an experimental developer snapshot, not a ready-to-use emulator or
 > a stable framework. It has demonstrated one specific, hash-verified Nintendo
@@ -11,14 +11,17 @@
 > has no compatibility promise, no stable API, and no turnkey clean-clone game
 > build yet. Internals and instructions may change without notice.
 
-ndsrecomp is a static recompiler for the **Nintendo DS**. In the same family
-as `nesrecomp`, `snesrecomp`, `psxrecomp`, `segagenesisrecomp`, and
-`gbarecomp`, it lifts guest ARM code to C ahead of time and runs that code
-natively rather than interpreting the immutable banks.
+ndsrecomp combines ahead-of-time ARM-to-C compilation with a Dynarmic JIT for
+the **Nintendo DS**. On supported x64 hosts, the default player path runs live
+ARM9 and ARM7 code through the JIT. The compiled banks handle entries that
+decline JIT execution, including native service boundaries. A counted
+interpreter handles uncovered instructions. The exit report separates static
+recompilation, JIT execution and interpretation for each CPU; JIT execution is
+host code, and is reported separately from code compiled ahead of time.
 
-This is **not** a general-purpose emulator. A thin runtime supplies the memory
-bus, two-CPU scheduling, hardware models, and optional SDL presentation. Code
-copied into RAM by the guest currently uses a bounded interpreter tier.
+The runtime supplies the memory bus, two-CPU scheduling, hardware models and
+SDL presentation. Guest writes to executable RAM invalidate the affected JIT
+code. Hosts without the JIT use the compiled banks and counted interpreter.
 
 ## Current demonstrated targets
 
@@ -32,7 +35,7 @@ matching and experimental same-machine local wireless multiplayer. Metroid
 Prime Hunters has early gameplay footage and title-specific 21:9 display
 bring-up. These are narrow bring-up results, not broad compatibility claims.
 
-Current source release: **[v0.6.10](https://github.com/mstan/ndsrecomp/releases/tag/v0.6.10)**.
+Current source release: **[v0.6.11](https://github.com/mstan/ndsrecomp/releases/tag/v0.6.11)**.
 
 ## Showcase
 
@@ -172,16 +175,22 @@ locally:
 ```
 
 The full runner additionally expects firmware RAM-bank captures matching the
-configs under `bios/firmware_banks/`. The current capture and regeneration
+configs now owned by NintendoDSMenuRecomp under `coverage/firmware-banks/`. The current capture and regeneration
 tools are `tools/capture_firmware_images.py` and
 `tools/export_firmware_bank_configs.py`, but this bootstrap workflow still
 assumes an active developer setup. Once every required bank exists under
-`generated/`, configure and build the runner:
+`generated/`, initialize the engine's pinned UI and build the runner:
 
 ```sh
+git submodule update --init --recursive
 cmake -G Ninja -B runner/build runner
 cmake --build runner/build
 ```
+
+For a different location, pass `-DNDS_RECOMP_UI_ROOT=/path/to/recomp-ui` or
+set the `RECOMP_UI_ROOT` environment variable. An explicit CMake value takes
+precedence. Launchers and the in-game menu use this same engine-owned pin.
+Missing headers or common runtime sources produce a setup error during configuration.
 
 SDL3 is the default host presentation backend. Configure with
 `-DNDS_SDL_BACKEND=SDL2` for the compatibility backend, or
@@ -219,13 +228,18 @@ independent:
 sha1 = "40-lowercase-hex-digits"
 
 [display]
-screen_layout = "stacked"          # stacked | separate | book | book-left
+screen_layout = "stacked"          # stacked | separate | pip | book | book-left
+screen_gap = false                 # stacked screens only
+screen_gap_size = 32               # lines, 1 through 192
 adaptive_widescreen = "none"       # none | top | bottom | both
 adaptive_capability = "top"        # exact-ROM capability; same choices
 adaptive_width = 448               # even width from 256 through 448
 adaptive_skybox_fill = false       # optional title-audited repair
 adaptive_hud_anchor = false        # title-audited text HUD band placement
 adaptive_hud_center_width = 64     # centered source band; multiple of 8
+adaptive_hud_gap_fill = false      # extend BG frame art across the gaps
+# adaptive_hud_gap_source = [L, R]       # one seam column per outer band
+# adaptive_hud_gap_scroll_x = [-1, ...]  # BG0..BG3 rest HOFS; -1 = live
 
 [system]
 startup_mode = "preserve"          # preserve | manual | automatic
@@ -234,6 +248,14 @@ startup_mode = "preserve"          # preserve | manual | automatic
 save_type = "eeprom"                # none | eeprom-tiny | eeprom | flash
 save_size = 8192                    # bytes; nonzero power of two
 ```
+
+`screen_gap` leaves black space between stacked screens, because much artwork is
+drawn across the console's hinge. `screen_gap_size` is its height in lines of a
+screen, 32 unless given and kept within 1 to 192; the console's own is about 88.
+The gap takes no touch and is left out of screenshots and captures. The runner's
+settings menu changes both and remembers them in the title's settings file.
+`NDS_SCREEN_GAP`, `NDS_SCREEN_GAP_SIZE`, `--screen-gap on|off` and
+`--screen-gap-size N` do so for one run.
 
 `screen_layout = "separate"` creates independently movable top and bottom
 windows. Pointer input is accepted only from the physical bottom-screen
@@ -266,7 +288,14 @@ needs and audits the cylindrical-sky repair heuristic. The equivalent one-run
 into authored left, center, and right bands over the wide 3D scene; affine,
 bitmap, and windowed layouts still fail closed.
 `adaptive_hud_center_width` keeps wider centered assemblies such as location
-names and energy bars intact while the remaining bands move outward. The
+names and energy bars intact while the remaining bands move outward.
+`adaptive_hud_gap_fill` fills the gaps between those bands with background
+frame art; by default it stretches the two columns beside each seam.
+`adaptive_hud_gap_source` instead names one native column inside each outer
+band and fills that whole gap row with its colour, and
+`adaptive_hud_gap_scroll_x` samples that column at each BG's rest horizontal
+scroll, so a title that sways its HUD through BGxHOFS keeps a static filler.
+Malformed or inconsistent gap declarations fail config loading. The
 equivalent one-run
 overrides are
 `NDS_SCREEN_LAYOUT` / `NDS_ADAPTIVE_WIDESCREEN` and the
@@ -315,6 +344,16 @@ running game.
 
 ## Copyright and licensing
 
+For this project's code covered by the [PolyForm Noncommercial License](LICENSE),
+[PERMISSIONS.md](PERMISSIONS.md) grants standing permission for voluntary
+donations, sponsorships, and advertising revenue, including support for broader
+development initiatives. Payment must not buy access to the software, games
+built with it, or their updates, features, or game content, including early access.
+
+Matthew Stanley has authority from the relevant copyright holders to grant
+these permissions for the project's PolyForm-covered code. Third-party
+components and code explicitly licensed under other terms retain those terms.
+
 This repository intentionally contains no Nintendo BIOS, firmware, ROM, save
 data, generated recompiled code, or binary embedding those materials. The
 checked-in showcase images are manually selected demonstration screenshots;
@@ -338,7 +377,7 @@ melonDS device models:
   melonDS and are under **GPL-3.0-or-later**; see [`LICENSE-GPL`](LICENSE-GPL).
 
 The `arm-recomp-core`, `freebios` and `recomp-ui` (the runner's in-game menu,
-`external/recomp-ui`) submodules carry their own licenses.
+`third_party/recomp-ui`) submodules carry their own licenses.
 
 **If you distribute a build:** `nds_runner` and `ndsref` binaries are
 GPL-3.0-or-later combined works. Ship [`LICENSE-GPL`](LICENSE-GPL) with them

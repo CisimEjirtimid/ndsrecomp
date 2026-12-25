@@ -1,3 +1,4 @@
+#include "../../src/display_limits.h"
 /*
     Copyright 2016-2024 melonDS team
 
@@ -188,6 +189,7 @@ void GPU3D::ResetRenderingState() noexcept
 
 void GPU3D::Reset() noexcept
 {
+    NativeProjectionCache.clear();
     CmdFIFO.Clear();
     CmdPIPE.Clear();
 
@@ -312,6 +314,7 @@ void GPU3D::Reset() noexcept
 
 void GPU3D::DoSavestate(Savestate* file) noexcept
 {
+    if (!file->Saving) NativeProjectionCache.clear();
     file->Section("GP3D");
 
     SoftRenderer* softRenderer = dynamic_cast<SoftRenderer*>(CurrentRenderer.get());
@@ -322,6 +325,25 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
 
     CmdFIFO.DoSavestate(file);
     CmdPIPE.DoSavestate(file);
+    if (file->Error) return;
+    if (!file->Saving)
+    {
+        // Stored commands have only eight meaningful bits. Reject malformed
+        // values before execution can use them as command-table indices.
+        for (u32 i = 0; i < 256; ++i)
+            if (CmdFIFO.Peek(i).Command > 0xFF)
+            {
+                file->Error = true;
+                return;
+            }
+        for (u32 i = 0; i < 4; ++i)
+            if (CmdPIPE.Peek(i).Command > 0xFF)
+            {
+                file->Error = true;
+                return;
+            }
+    }
+
 
     file->Var32(&NumCommands);
     file->Var32(&CurCommand);
@@ -1140,78 +1162,7 @@ void GPU3D::SubmitPolygon() noexcept
     {
         Vertex* vtx = &clippedvertices[i];
 
-        // W is truncated to 24 bits at this point
-        // if this W is zero, the polygon isn't rendered
-        vtx->Position[3] &= 0x00FFFFFF;
-
-        // viewport transform
-        // note: the DS performs these divisions using a 32-bit divider
-        // thus, if W is greater than 0xFFFF, some precision is sacrificed
-        // to make the numbers fit into the divider
-        u32 viewport_width, viewport_x;
-        if (HostViewRollActive())
-        {
-            // SubmitVertex already scaled the turned clip X to the band.
-            viewport_x = 0;
-            viewport_width = RenderWidth;
-        }
-        else if (GuestWideProjection)
-        {
-            // Guest screen X 0..256 already means the whole RenderWidth band,
-            // so every viewport maps linearly onto it. The end is derived from
-            // the sum, not from a scaled width, so viewports the guest emits
-            // back to back still tile without a seam.
-            const u32 x_start = (Viewport[0] * RenderWidth) / 256;
-            const u32 x_end = ((Viewport[0] + Viewport[4]) * RenderWidth) / 256;
-            viewport_x = x_start;
-            viewport_width = x_end - x_start;
-        }
-        else
-        {
-            const bool enhanced_full_viewport =
-                RenderWidth > 256 && Viewport[0] == 0 && Viewport[4] == 256;
-            viewport_width = enhanced_full_viewport ? RenderWidth : Viewport[4];
-            viewport_x = enhanced_full_viewport
-                ? 0 : Viewport[0] + (RenderWidth - 256) / 2;
-        }
-        u32 posX, posY;
-        u32 w = vtx->Position[3];
-        if (w == 0)
-        {
-            posX = 0;
-            posY = 0;
-        }
-        else
-        {
-            posX = vtx->Position[0] + w;
-            posY = -vtx->Position[1] + w;
-            u32 den = w;
-
-            if (w > 0xFFFF)
-            {
-                posX >>= 1;
-                posY >>= 1;
-                den  >>= 1;
-            }
-
-            den <<= 1;
-            posX = ((posX * viewport_width) / den) + viewport_x;
-            posY = ((posY * Viewport[5]) / den) + Viewport[3];
-        }
-
-        vtx->FinalPosition[0] = posX & 0x1FF;
-        vtx->FinalPosition[1] = posY & 0xFF;
-
-        // hi-res positions
-        // to consider: only do this when using the GL renderer? apply the aforementioned quirk to this?
-        if (w != 0)
-        {
-            posX = ((((s64)(vtx->Position[0] + w) * viewport_width) << 4) / (((s64)w) << 1)) + (viewport_x << 4);
-            posY = ((((s64)(-vtx->Position[1] + w) * Viewport[5]) << 4) / (((s64)w) << 1)) + (Viewport[3] << 4);
-
-            vtx->HiresPosition[0] = posX & 0x1FFF;
-            vtx->HiresPosition[1] = posY & 0xFFF;
-        }
+        ProjectVertex(vtx);
     }
 
     // zero-dot W check:
@@ -1419,6 +1370,100 @@ void GPU3D::SubmitPolygon() noexcept
         LastStripPolygon = poly;
     else
         LastStripPolygon = NULL;
+}
+
+void GPU3D::ProjectVertex(Vertex* vtx) noexcept
+{
+    // W is truncated to 24 bits at this point
+    // if this W is zero, the polygon isn't rendered
+    vtx->Position[3] &= 0x00FFFFFF;
+
+    ProjectionCache::Key key{};
+    if (NativeProjectionCache.enabled) {
+        for (unsigned i = 0; i < 4; ++i) key[i] = static_cast<u32>(vtx->Position[i]);
+        for (unsigned i = 0; i < 6; ++i) key[i + 4] = Viewport[i];
+        key[10] = RenderWidth; key[11] = (GuestWideProjection ? 1u : 0u) | (HostViewRollActive() ? u32(HostViewRoll) << 1 : 0u);
+        if (const auto* hit = NativeProjectionCache.find(key)) {
+            vtx->FinalPosition[0] = (*hit)[0]; vtx->FinalPosition[1] = (*hit)[1];
+            // The reference leaves hires coordinates alone for zero W.
+            if (vtx->Position[3]) {
+                vtx->HiresPosition[0] = (*hit)[2]; vtx->HiresPosition[1] = (*hit)[3];
+            }
+            return;
+        }
+    }
+
+    // viewport transform
+    // note: the DS performs these divisions using a 32-bit divider
+    // thus, if W is greater than 0xFFFF, some precision is sacrificed
+    // to make the numbers fit into the divider
+    u32 viewport_width, viewport_x;
+    if (HostViewRollActive())
+    {
+        // SubmitVertex already scaled the turned clip X to the band.
+        viewport_x = 0;
+        viewport_width = RenderWidth;
+    }
+    else if (GuestWideProjection)
+    {
+        // Guest screen X 0..256 already means the whole RenderWidth band,
+        // so every viewport maps linearly onto it. The end is derived from
+        // the sum, not from a scaled width, so viewports the guest emits
+        // back to back still tile without a seam.
+        const u32 x_start = (Viewport[0] * RenderWidth) / 256;
+        const u32 x_end = ((Viewport[0] + Viewport[4]) * RenderWidth) / 256;
+        viewport_x = x_start;
+        viewport_width = x_end - x_start;
+    }
+    else
+    {
+        const bool enhanced_full_viewport =
+            RenderWidth > 256 && Viewport[0] == 0 && Viewport[4] == 256;
+        viewport_width = enhanced_full_viewport ? RenderWidth : Viewport[4];
+        viewport_x = enhanced_full_viewport
+            ? 0 : Viewport[0] + (RenderWidth - 256) / 2;
+    }
+    u32 posX, posY;
+    u32 w = vtx->Position[3];
+    if (w == 0)
+    {
+        posX = 0;
+        posY = 0;
+    }
+    else
+    {
+        posX = vtx->Position[0] + w;
+        posY = -vtx->Position[1] + w;
+        u32 den = w;
+
+        if (w > 0xFFFF)
+        {
+            posX >>= 1;
+            posY >>= 1;
+            den  >>= 1;
+        }
+
+        den <<= 1;
+        posX = ((posX * viewport_width) / den) + viewport_x;
+        posY = ((posY * Viewport[5]) / den) + Viewport[3];
+    }
+
+    vtx->FinalPosition[0] = posX & 0x1FF;
+    vtx->FinalPosition[1] = posY & 0xFF;
+
+    // hi-res positions
+    // to consider: only do this when using the GL renderer? apply the aforementioned quirk to this?
+    if (w != 0)
+    {
+        posX = ((((s64)(vtx->Position[0] + w) * viewport_width) << 4) / (((s64)w) << 1)) + (viewport_x << 4);
+        posY = ((((s64)(-vtx->Position[1] + w) * Viewport[5]) << 4) / (((s64)w) << 1)) + (Viewport[3] << 4);
+
+        vtx->HiresPosition[0] = posX & 0x1FFF;
+        vtx->HiresPosition[1] = posY & 0xFFF;
+    }
+    if (NativeProjectionCache.enabled)
+        NativeProjectionCache.insert(key, {vtx->FinalPosition[0], vtx->FinalPosition[1],
+            w ? vtx->HiresPosition[0] : 0, w ? vtx->HiresPosition[1] : 0});
 }
 
 void GPU3D::SubmitVertex() noexcept
@@ -1683,6 +1728,14 @@ void GPU3D::BoxTest(const u32* params) noexcept
         cube[i].Position[1] = ((s64)x*ClipMatrix[1] + (s64)y*ClipMatrix[5] + (s64)z*ClipMatrix[9] + (s64)0x1000*ClipMatrix[13]) >> 12;
         cube[i].Position[2] = ((s64)x*ClipMatrix[2] + (s64)y*ClipMatrix[6] + (s64)z*ClipMatrix[10] + (s64)0x1000*ClipMatrix[14]) >> 12;
         cube[i].Position[3] = ((s64)x*ClipMatrix[3] + (s64)y*ClipMatrix[7] + (s64)z*ClipMatrix[11] + (s64)0x1000*ClipMatrix[15]) >> 12;
+        // Visibility must use the same clip volume as SubmitVertex. Otherwise
+        // the guest skips whole models (including MKDS karts and items) in
+        // the extra horizontal band before their vertices reach rendering.
+        // Keep native/subviewport and guest-widened projections unchanged.
+        if (!GuestWideProjection &&
+            RenderWidth > 256 && Viewport[0] == 0 && Viewport[4] == 256)
+            cube[i].Position[0] = static_cast<s32>(
+                (static_cast<s64>(cube[i].Position[0]) * 256) / RenderWidth);
     }
 
     // front face (-Z)
@@ -2718,7 +2771,7 @@ void GPU3D::SetRenderXPos(u16 xpos) noexcept
 void GPU3D::SetRenderWidth(u32 width) noexcept
 {
     if (width < 256) width = 256;
-    if (width > 448) width = 448;
+    if (width > kNdsMaxAdaptiveWidth) width = kNdsMaxAdaptiveWidth;
     if (width & 1) width--;
     RenderWidth = width;
     if (CurrentRenderer) CurrentRenderer->SetRenderWidth(width);
@@ -2851,6 +2904,19 @@ void GPU3D::WriteToGXFIFO(u32 val) noexcept
         }
         if (ParamCount < TotalParams)
             break;
+    }
+}
+
+const u8* GPU3D::CommandParamCounts() noexcept { return CmdNumParams; }
+
+void GPU3D::WriteDecodedGXFIFO(u32 value, const u8* commands, u32 count) noexcept
+{
+    for (u32 i = 0; i < count; ++i)
+    {
+        CmdFIFOEntry entry;
+        entry.Command = commands[i];
+        entry.Param = value;
+        CmdFIFOWrite(entry);
     }
 }
 

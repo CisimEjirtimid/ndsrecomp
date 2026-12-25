@@ -275,11 +275,9 @@ layout (std430, binding = 6) buffer BinResultBuffer
 {
     uvec4 VariantWorkCount[MaxVariants];
     uint SortedWorkOffset[MaxVariants];
+    uint VariantWorkItems[MaxVariants];
 
     uvec4 SortWorkWorkCount;
-
-    // ndsrecomp: (1, rows, row length, work tiles) of each variant
-    uvec4 VariantDispatch[MaxVariants];
 
     uint BinningMaskAndOffset[];
     //uint BinnedMaskCoarse[TilesPerLine*TileLines*CoarseBinStride];
@@ -344,6 +342,31 @@ const uint ResultAttrStart = ResultDepthStart+ScreenWidth*ScreenHeight*2;
 
 const char* Common = R"(
 
+#ifdef NDS_CAPTURE_FIRST
+layout (location = 2) uniform uint CapturePhase;
+#if defined(Rasterise) || defined(DepthBlend)
+layout (location = 3) uniform bool CaptureHalo;
+
+// LowResFB samples the original scaled raster at multiples of RenderScale.
+// Edge marking also reads the four adjacent depth/attribute values. No other
+// raster/resolve operation has cross-pixel dependencies.
+bool NativeCaptureSample(ivec2 position)
+{
+    ivec2 rest = position % RenderScale;
+    return all(equal(rest, ivec2(0))) || (CaptureHalo &&
+        ((rest.x == 0 && (rest.y == 1 || rest.y == RenderScale - 1)) ||
+         (rest.y == 0 && (rest.x == 1 || rest.x == RenderScale - 1))));
+}
+
+bool SkipCapturePhase(ivec2 position)
+{
+    if (CapturePhase == 0U) return false;
+    bool native = NativeCaptureSample(position);
+    return CapturePhase == 1U ? !native : native;
+}
+#endif
+#endif
+
 #define TileSize 8
 const int CoarseTileCountX = 8;
 const int CoarseTileCountY = 4;
@@ -358,8 +381,6 @@ const int BinStride = 2048/32;
 const int CoarseBinStride = BinStride/32;
 
 const int MaxVariants = 256;
-// ndsrecomp: work tiles in a row of a variant's rasterise dispatch
-const int VariantDispatchRow = 1024;
 
 layout (std140, binding = 0) uniform MetaUniform
 {
@@ -1028,17 +1049,19 @@ void main()
         if (gl_GlobalInvocationID.x == 0)
         {
             // a bit of a cheat putting this here, but this shader won't run that often
-            SortWorkWorkCount = uvec4((VariantWorkCount[0].w + 31) / 32, 1, 1, 0);
+            uint groups = (VariantWorkCount[0].w + 31u) / 32u;
+            uint columns = max(1u, (groups + 65534u) / 65535u);
+            SortWorkWorkCount = uvec4(columns, (groups + columns - 1u) / columns, 1, 0);
         }
-        uint workCount = VariantWorkCount[gl_GlobalInvocationID.x].z;
-        SortedWorkOffset[gl_GlobalInvocationID.x] = atomicAdd(VariantWorkCount[1].w, workCount);
-        // ndsrecomp: one work group a tile, and a dispatch takes at most
-        // 65535 groups in a dimension, fewer than one variant's tiles at a
-        // high resolution: rows of VariantDispatchRow, the last one cut
-        // short by the rasteriser
-        VariantDispatch[gl_GlobalInvocationID.x] = uvec4(1U,
-            (workCount + uint(VariantDispatchRow - 1)) / uint(VariantDispatchRow),
-            min(workCount, uint(VariantDispatchRow)), workCount);
+        uint variant = gl_GlobalInvocationID.x;
+        uint count = VariantWorkCount[variant].z;
+        SortedWorkOffset[variant] = atomicAdd(VariantWorkCount[1].w, count);
+        VariantWorkItems[variant] = count;
+        // GL4.3 guarantees only 65,535 work groups per dispatch axis. Spread
+        // large variants over X/Z with less than one row of unused groups.
+        uint columns = max(1u, (count + 65534u) / 65535u);
+        VariantWorkCount[variant].x = columns;
+        VariantWorkCount[variant].z = (count + columns - 1u) / columns;
     }
 }
 
@@ -1054,19 +1077,29 @@ layout (local_size_x = 32) in;
 
 void main()
 {
-    if (gl_GlobalInvocationID.x < VariantWorkCount[0].w)
+    uint workIndex = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) *
+        gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (workIndex < VariantWorkCount[0].w)
     {
-        uvec2 workDesc = WorkDescs[WorkDescsUnsortedStart + gl_GlobalInvocationID.x];
+        uvec2 workDesc = WorkDescs[WorkDescsUnsortedStart + workIndex];
         int inVariantOffset = int(bitfieldExtract(workDesc.y, 11, 21));
         int polygonIdx = int(bitfieldExtract(workDesc.y, 0, 11));
         int variantIdx = Polygons[polygonIdx].Variant;
 
         int sortedIndex = int(SortedWorkOffset[variantIdx]) + inVariantOffset;
-        WorkDescs[WorkDescsSortedStart + sortedIndex] = uvec2(workDesc.x, bitfieldInsert(workDesc.y, gl_GlobalInvocationID.x, 11, 21));
+        WorkDescs[WorkDescsSortedStart + sortedIndex] = uvec2(workDesc.x, bitfieldInsert(workDesc.y, workIndex, 11, 21));
     }
 }
 
 )";
+
+const std::string RasterWorkIndex{R"(
+bool GetRasterWorkIndex(out uint index)
+{
+    index = gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    return index < VariantWorkItems[CurVariant];
+}
+)"};
 
 const std::string Rasterise =
     PolygonBuffer +
@@ -1081,10 +1114,10 @@ layout (binding = 0) uniform usampler2DArray CurrentTexture;
 
 layout (location = 0) uniform uint CurVariant;
 layout (location = 1) uniform vec2 InvTextureSize;
-layout (location = 2) uniform int TextureFiltering;
+layout (location = 4) uniform int TextureFiltering;
 
 #ifdef UseTexture
-// Host texture filtering (patch 0020; TextureFiltering, off by default).
+// Host texture filtering (patch 0028; TextureFiltering, off by default).
 // The DS samples the nearest texel. An upscaled texture drawn smaller than
 // its texels then aliases (thin lines break into ticks, fine patterns
 // crawl), and one drawn larger shows its texel grid. Filtered, a pixel
@@ -1201,15 +1234,17 @@ uvec4 SampleFiltered(Polygon polygon, XSpanSetup xspan, ivec2 position, ivec2 uv
 }
 #endif
 
+)" + RasterWorkIndex + R"(
 void main()
 {
-    // ndsrecomp: the variant's work tiles in rows (VariantDispatch)
-    uint workIdx = gl_WorkGroupID.y * uint(VariantDispatchRow) + gl_WorkGroupID.z;
-    if (workIdx >= VariantDispatch[CurVariant].w)
-        return;
-    uvec2 workDesc = WorkDescs[WorkDescsSortedStart + SortedWorkOffset[CurVariant] + workIdx];
+    uint workIndex;
+    if (!GetRasterWorkIndex(workIndex)) return;
+    uvec2 workDesc = WorkDescs[WorkDescsSortedStart + SortedWorkOffset[CurVariant] + workIndex];
     Polygon polygon = Polygons[bitfieldExtract(workDesc.y, 0, 11)];
     ivec2 position = ivec2(bitfieldExtract(workDesc.x, 0, 16), bitfieldExtract(workDesc.x, 16, 16)) + ivec2(gl_LocalInvocationID.xy);
+#ifdef NDS_CAPTURE_FIRST
+    if (SkipCapturePhase(position)) return;
+#endif
     int tileOffset = int(bitfieldExtract(workDesc.y, 11, 21)) * TileSize * TileSize + TileSize * int(gl_LocalInvocationID.y) + int(gl_LocalInvocationID.x);
 
     uint color = 0U;
@@ -1604,6 +1639,9 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
 void main()
 {
     int linearTile = int(gl_WorkGroupID.x + (gl_WorkGroupID.y * TilesPerLine));
+#ifdef NDS_CAPTURE_FIRST
+    if (SkipCapturePhase(ivec2(gl_GlobalInvocationID.xy))) return;
+#endif
 
     uint coarseMaskLo = BinningMaskAndOffset[BinningCoarseMaskStart + linearTile*CoarseBinStride + 0];
     uint coarseMaskHi = BinningMaskAndOffset[BinningCoarseMaskStart + linearTile*CoarseBinStride + 1];
@@ -1682,6 +1720,13 @@ uint BlendFog(uint color, uint depth)
 void main()
 {
     int srcX = int(gl_GlobalInvocationID.x);
+#ifdef NDS_CAPTURE_FIRST
+    // Phase one only publishes the exact native samples. Phase two resolves
+    // the complete enhanced display after all remaining neighbours exist.
+    if (CapturePhase == 1U &&
+        any(notEqual(ivec2(gl_GlobalInvocationID.xy) % RenderScale, ivec2(0))))
+        return;
+#endif
     int resultOffset = int(srcX) + int(gl_GlobalInvocationID.y) * ScreenWidth;
 
     uvec2 color = uvec2(ResultValue[resultOffset+ResultColorStart], ResultValue[resultOffset+FramebufferStride+ResultColorStart]);
@@ -1798,7 +1843,11 @@ void main()
     const int scale = RenderScale;
     ivec2 lowresCoordinate = ivec2(gl_GlobalInvocationID.xy) / scale;
     ivec2 lowresCoordinateRest = ivec2(gl_GlobalInvocationID.xy) % scale;
-    if (lowresCoordinateRest == ivec2(0, 0))
+    if (lowresCoordinateRest == ivec2(0, 0)
+#ifdef NDS_CAPTURE_FIRST
+        && CapturePhase != 2U // the immutable native pack already owns these
+#endif
+        )
     {
         uvec4 color8;
         color8.x = bitfieldExtract(color.x, 0, 8);

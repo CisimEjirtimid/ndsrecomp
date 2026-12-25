@@ -4,6 +4,17 @@ Software is copyrighted even when its source is publicly visible. This file
 records the origin and licensing posture of code and tooling in this repository;
 it is not a legal guarantee of non-infringement.
 
+## Optional Dynarmic execution
+
+The Windows x64 MKDS Performance backend optionally links Dynarmic, pinned to
+`a41c380246d3d9f9874f0f792d234dc0cc17c180`, with the repository's
+`runner/cmake/dynarmic-readonly-pages.patch`. Dynarmic is copyright merryhime
+and contributors under its ISC license; its bundled dependencies retain their
+own notices. The matching release source archive includes the pinned SDK and
+patch, and the binary package includes the SDK/dependency license notices.
+Faithful and portable builds do not require the SDK. This does not enable the
+MKDS-specific execution implementation for other titles.
+
 ## Project-owned code
 
 Except for the items described below, the tracked implementation and
@@ -23,9 +34,14 @@ attached to any part of such a work, so the project's own code inside that
 boundary must keep a GPL-compatible license. The shared
 `external/arm-recomp-core` and `third_party/freebios` submodules are separate
 repositories under their own terms, and are MIT for the same reason.
+`external/recomp-presentation-core` (host output geometry, frame pacing and
+PNG encoding) is likewise a separate repository whose aggregate license is MIT;
+its `LICENSE-SCOPE.md` records the MIT grant covering the retained Genesis
+pacing notice.
 
 A third group of files is neither: `runner/vendor/melonds/`,
-`runner/src/melonds_compute/`, `runner/src/frontend.cpp`, and `oracle/patches/`
+`runner/src/melonds_compute/`, `runner/src/frontend.cpp`,
+`runner/tests/gx_command_batch_test.cpp`, `runner/tests/native_gl_test.cpp`, and `oracle/patches/`
 are derivative works of melonDS and are under **GPL-3.0-or-later**, with the
 license text in [`LICENSE-GPL`](LICENSE-GPL). That includes the
 project-written shim headers and interface slices inside them, which reproduce
@@ -90,7 +106,7 @@ remains a device model, not HLE).
 - Vendored unmodified from tag `1.0rc` (`src/` paths, byte-identical):
   `FIFO.h`, `types.h`, `Savestate.h`, `Savestate.cpp`,
   `NonStupidBitfield.h`, `GPU3D_Texcache.cpp`, `GPU3D_TexcacheOpenGL.h`,
-  `OpenGLSupport.h`, and `PlatformOGL.h`, plus
+  `OpenGLSupport.h`, `PlatformOGL.h`, and `GPU3D_OpenGL_shaders.h`, plus
   `xxhash/xxhash.c`, `xxhash/xxhash.h`, and
   `frontend/glad/{glad.c,glad.h,khrplatform.h}` stored locally under
   `runner/vendor/melonds/glad/`.
@@ -100,7 +116,8 @@ remains a device model, not HLE).
   (patch `0009`, host-only adaptive render width plus the attribute
   surface and a soft-renderer thread-restart fix; `GPU3D.cpp`/`GPU3D.h`
   additionally patch `0016`, the opt-in guest-wide-projection viewport
-  mode), and
+  mode, and patch `0020`, decoded GXFIFO ingress alongside the unchanged
+  reference packed-word parser), and
   `GPU3D_Compute.cpp`, `GPU3D_Compute.h`, `GPU3D_Compute_shaders.h`
   (patch `0010`, adaptive width, polygon-ID attributes in the low
   resolution surface, and the internal-resolution accessors; patch `0014`,
@@ -121,6 +138,24 @@ remains a device model, not HLE).
   minimal interface slice the vendored units consume; as derived interfaces
   they are likewise GPL-3.0-or-later. The bridge `runner/src/gpu3d.cpp`
   implements them against the runner's own device models.
+- `GPU3D_OpenGL.cpp` and `GPU3D_OpenGL.h` import the native rasterizer from
+  the same pinned `1.0rc` commit, `e3fa6f4224e0d706df3ee262ae41cfb0deadc593`.
+  Applied patch `0022` adapts its flat VRAM inputs, widened surfaces, packed
+  RGB6/alpha5 and polygon-ID output, HD surface and clear-bitmap fallback.
+  `GPU3D_OpenGL_Output.h` and `melonds_compute/CaptureReference.{h,cpp}` are
+  project-written GPL-3.0-or-later adapters. The native renderer remains an
+  experimental build selection; guest VRAM capture uses the retained integer
+  software rasterizer independently of the native host output.
+- `GPU3D_CommandBatch.h` adapts the packed-word protocol from the same pinned
+  `GPU3D::WriteToGXFIFO` into a bounded, generation-checked decoded-command
+  cache. It is GPL-3.0-or-later with the melonDS copyright retained. It caches
+  no matrix/geometry results and changes no renderer arithmetic. The legacy
+  parser is retained and used directly by the differential test.
+- `GPU3D_ProjectionCache.h` is a project-written GPL-3.0-or-later cache of
+  exact integer viewport results. Patch `0021` extracts the existing projection
+  body without changing its arithmetic and adds the optional cache. The
+  cache-disabled body remains the reference; the MPH submission HLE build
+  enables caching. No GPU resources, color, timing or polygon state is cached.
 - Project-written compute adapters under `runner/src/melonds_compute/`
   provide the host GL-context owner, the `GLCompositor` interface slice, and
   the `Platform` file-service slice consumed by the byte-identical upstream

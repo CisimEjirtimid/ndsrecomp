@@ -15,11 +15,24 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "state.h"
+#include "arm9_native.h"
 #include "scheduler.h"
 #include "direct_boot.h"
+#if defined(NDS_PLATFORM_EXTENSION)
+#include "platform_extension.h"
+#endif
+#include "firmware_boot.h"
+#include "firmware_image.h"
+#if defined(NDS_WHOLE_ASSETS)
+#include "whole_asset_service.h"
+#endif
+#if defined(NDS_OFFLINE_ARM7)
+#include "offline_arm7.h"
+#endif
 #include "generated_firmware.h"
 #include "firmware_state.h"
 #include "firmware_user_settings.h"
@@ -31,13 +44,19 @@
 #if defined(NDS_MPH_MATH_HLE)
 #include "hle_mph_math.h"
 #endif
+#if defined(NDS_MPH_SUBMIT_HLE)
+#include "hle_mph_submit.h"
+#endif
 #if defined(NDS_MKDS_HLE)
 #include "hle_mkds.h"
 #endif
 #include "io.h"
 #include "debug_server.h"
 #include "host_profile.h"
+#include "guest_job_profile.h"
 #include "diagnostics.h"
+#include "headroom.h"
+#include "path_audit.h"
 #include "dispatch_timing.h"
 #include "emu_profile.h"
 // Generated at BUILD time into the binary dir (cmake/NdsBuildIdScript.cmake),
@@ -46,6 +65,7 @@
 #include "nds_build_id.h"
 #include "frontend.h"
 #include "gpu2d.h"
+#include "gpu2d_window.h"
 #include "gpu3d.h"
 #include "live_overlay.h"
 #include "live_overlay_platform.h"
@@ -53,22 +73,29 @@
 #include "net/net_ring.h"
 #include "net/net_capture.h"
 #include "net/wfc_provider.h"
+#include "build_policy.h"
 #include "wifi_net.h"
 #include "profile_report.h"
 #include "sha1.h"
 #include "title_banks.h"
+#include "execution_model.h"
+#include "mod_runtime.h"
 #include "coverage_manifest.h"
 #include "title_patches.h"
 #include "title_plugin.h"
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
 #include "melonds_compute/ComputeHost.h"
+#include "melonds_compute/CpuSurvivorHost.h"
+#include "gpu3d_survivors.h"
 #endif
 
 // Generated per-CPU dispatch tables (C linkage).
+#if defined(NDS_RETAIL_BIOS_BANKS)
 extern "C" const DispatchEntry g_dispatch_arm9_bios[];
 extern "C" const unsigned g_dispatch_arm9_bios_len;
 extern "C" const DispatchEntry g_dispatch_arm7_bios[];
 extern "C" const unsigned g_dispatch_arm7_bios_len;
+#endif
 extern "C" const DispatchEntry g_dispatch_freebios_arm9[];
 extern "C" const unsigned g_dispatch_freebios_arm9_len;
 extern "C" const DispatchEntry g_dispatch_freebios_arm7[];
@@ -340,7 +367,43 @@ std::filesystem::path exe_dir_from_argv(const char* argv0) {
 
 }  // namespace
 
+#if defined(NDS_PLATFORM_EXTENSION)
+// Every way out of a run: write what must last, then say what was refused.
+static int finish_platform() {
+    const bool written = nds_platform_extension().finish();
+    std::fprintf(stderr, "[platform] %s\n", nds_platform_extension().summary().c_str());
+    return nds_platform_stopped() ? 3 : written ? 0 : 1;
+}
+#endif
+
 int main(int argc, char** argv) {
+    std::atexit(nds_path_audit_report);
+    std::atexit(nds_headroom_report);
+    nds_headroom_native_provider(nds_arm9_native_counters);
+    nds_headroom_gpu_provider(nds_gpu3d_headroom_counters);
+    nds_headroom_calibrate();
+    std::atexit([]{
+        if(nds_diagnostics_enabled()) {
+            const auto path=nds_diagnostics_make_path("headroom.json");
+            if(!nds_headroom_dump(path.c_str()))std::fprintf(stderr,"[headroom] could not write field/stall record\n");
+        }
+    });
+    std::atexit([]{std::fprintf(stderr,"[native-invalidations] %s\n",nds_arm9_native_invalidations_json().c_str());});
+    std::fprintf(stderr,"[build-quality] profile=%s optimization=%s NDEBUG=%d IPO=%s PGO=%s rings=%s\n",
+        NDS_QUALITY_PROFILE,
+#if defined(__OPTIMIZE__) || (defined(_MSC_VER) && !defined(_DEBUG))
+        "enabled",
+#else
+        "disabled",
+#endif
+#if defined(NDEBUG)
+        1,
+#else
+        0,
+#endif
+        NDS_QUALITY_IPO,NDS_QUALITY_PGO,NDS_QUALITY_RINGS);
+    // Also runs on ordinary error exits, independent of optional profiling.
+    std::atexit(nds_instruction_share_report);
     // stderr is the runner's diagnostic stream and is read from files by
     // harnesses and field-bundle collectors. Under Windows UCRT a redirected
     // stderr becomes BLOCK buffered, so a force-killed process loses its tail
@@ -395,6 +458,8 @@ int main(int argc, char** argv) {
     std::string config_path = "game.toml";
     std::string cli_screen_layout;
     std::string cli_title_plugin;
+    std::string cli_screen_gap, cli_screen_gap_size;
+    std::string cli_pip_corner, cli_pip_main;
     std::string cli_fullscreen;
     std::string cli_adaptive_screens;
     std::string cli_widescreen_width;
@@ -432,6 +497,7 @@ int main(int argc, char** argv) {
     bool cli_freebios = false;
     std::string cli_instance_index;
     std::string cli_save_path;
+    std::string cli_execution_model = "default";
     std::string cli_diagnostics;
     std::string cli_diagnostics_dir;
     std::string cli_diagnostics_interval_ms;
@@ -443,6 +509,8 @@ int main(int argc, char** argv) {
     std::string cli_coverage_manifest;
     bool coverage_manifest_disabled = false;
     std::string cli_firmware_path;
+    std::string cli_bios7_path;
+    std::string cli_bios9_path;
     std::string cli_firmware_state_path;
     std::string cli_net_ring_filter;
     std::string cli_network_enabled;
@@ -472,7 +540,6 @@ int main(int argc, char** argv) {
     std::string cli_savestate_dir;
     std::string cli_save_state_on_exit;
     std::string cli_load_state;
-    std::string cli_perf_governor;
     uint64_t budget = 4000000ull;
     bool serve = false;
     bool interactive = false;
@@ -508,10 +575,39 @@ int main(int argc, char** argv) {
             // the oracle gates compare RTC state, so parity runs keep the
             // deterministic power-on clock.
             g_nds_rtc_host = true;
+        } else if (a == "--capture-out" && i + 1 < argc) {
+            frontend_options.capture.out_dir = argv[++i];
+            frontend_options.capture.enabled = true;
+            interactive = true;
+        } else if (a == "--capture-size" && i + 1 < argc) {
+            if (std::sscanf(argv[++i], "%dx%d", &frontend_options.capture.width,
+                            &frontend_options.capture.height) != 2 ||
+                frontend_options.capture.width < 16 || frontend_options.capture.height < 16) {
+                std::fprintf(stderr, "bad --capture-size\n");
+                return 2;
+            }
+        } else if (a == "--capture-layout" && i + 1 < argc) {
+            frontend_options.capture.layout = argv[++i];
+        } else if (a == "--capture-from" && i + 1 < argc) {
+            frontend_options.capture.from = std::strtol(argv[++i], nullptr, 10);
+        } else if (a == "--capture-to" && i + 1 < argc) {
+            frontend_options.capture.to = std::strtol(argv[++i], nullptr, 10);
+        } else if (a == "--capture-every" && i + 1 < argc) {
+            frontend_options.capture.every = std::max(1l, std::strtol(argv[++i], nullptr, 10));
+        } else if (a == "--capture-wav" && i + 1 < argc) {
+            frontend_options.capture.wav_path = argv[++i];
+            frontend_options.capture.enabled = true;
+            interactive = true;
+        } else if (a == "--input-script" && i + 1 < argc) {
+            frontend_options.capture.input_path = argv[++i];
+        } else if (a == "--exit-at-frame" && i + 1 < argc) {
+            frontend_options.capture.exit_at = std::strtol(argv[++i], nullptr, 10);
         } else if (a == "--port" && i + 1 < argc) {
             port = static_cast<uint16_t>(std::strtoul(argv[++i], nullptr, 0));
         } else if (a == "--rom" && i + 1 < argc) {
             rom_path = argv[++i];
+        } else if (a == "--execution-model" && i + 1 < argc) {
+            cli_execution_model = argv[++i];
         } else if (a == "--save-path" && i + 1 < argc) {
             cli_save_path = argv[++i];
         } else if (a == "--diagnostics" && i + 1 < argc) {
@@ -528,6 +624,10 @@ int main(int argc, char** argv) {
             coverage_manifest_disabled = true;
         } else if (a == "--no-save") {
             save_disabled = true;
+        } else if (a == "--bios7-path" && i + 1 < argc) {
+            cli_bios7_path = argv[++i];
+        } else if (a == "--bios9-path" && i + 1 < argc) {
+            cli_bios9_path = argv[++i];
         } else if (a == "--firmware-path" && i + 1 < argc) {
             cli_firmware_path = argv[++i];
         } else if (a == "--firmware-state-path" && i + 1 < argc) {
@@ -535,10 +635,37 @@ int main(int argc, char** argv) {
         } else if (a == "--config" && i + 1 < argc) {
             config_path = argv[++i];
             config_explicit = true;
+        } else if (a == "--start-paused") {
+            frontend_options.start_paused = true;
         } else if (a == "--screen-layout" && i + 1 < argc) {
             cli_screen_layout = argv[++i];
         } else if (a == "--title-plugin" && i + 1 < argc) {
             cli_title_plugin = argv[++i];
+        } else if (a == "--screen-gap" && i + 1 < argc) {
+            cli_screen_gap = argv[++i];
+        } else if (a == "--screen-gap-size" && i + 1 < argc) {
+            cli_screen_gap_size = argv[++i];
+        } else if (a == "--pip-corner" && i + 1 < argc) {
+            cli_pip_corner = argv[++i];
+        } else if (a == "--pip-main-screen" && i + 1 < argc) {
+            cli_pip_main = argv[++i];
+        } else if (a == "--window-scale" && i + 1 < argc) {
+            const std::string value = argv[++i];
+            if (value.size() != 1 || value[0] < '1' || value[0] > '8') {
+                std::fprintf(stderr, "invalid --window-scale (expected 1..8)\n");
+                return 2;
+            }
+            frontend_options.window_scale = value[0] - '0';
+        } else if ((a == "--keyboard-bindings" || a == "--gamepad-bindings") &&
+                   i + 1 < argc) {
+            const bool pad = a == "--gamepad-bindings";
+            if (!nds_parse_bindings(argv[++i], pad, pad
+                    ? &frontend_options.gamepad_bindings
+                    : &frontend_options.keyboard_bindings)) {
+                std::fprintf(stderr, "invalid %s (expected 12 NDS bindings)\n", a.c_str());
+                return 2;
+            }
+            if (pad) frontend_options.custom_gamepad_bindings = true;
         } else if (a == "--fullscreen" && i + 1 < argc) {
             cli_fullscreen = argv[++i];
         } else if (a == "--adaptive-widescreen" && i + 1 < argc) {
@@ -693,27 +820,36 @@ int main(int argc, char** argv) {
             cli_load_state = argv[++i];
         } else if (a == "--save-state-on-exit" && i + 1 < argc) {
             cli_save_state_on_exit = argv[++i];
-        } else if (a == "--performance-governor" && i + 1 < argc) {
-            cli_perf_governor = argv[++i];
         } else if (a == "--help" || a == "-h") {
             std::fprintf(stderr,
                 "usage: %s [bios-dir] [cycle-budget] [--rom game.nds] "
                 "[--serve|--interactive] [--port 19842] "
                 "[--save-path game.sav|--no-save] "
+                "[--execution-model faithful|performance] "
                 "[--diagnostics on|off] [--diagnostics-dir dir] "
                 "[--diagnostics-interval-ms ms] "
+                "[--capture-out DIR --capture-size WxH --capture-layout stacked|top-large "
+                "--capture-from N --capture-to N --capture-every K --capture-wav FILE "
+                "--input-script FILE --exit-at-frame N] (headless capture, implies --interactive) "
                 "[--runtime-settings-path FILE] "
                 "[--coverage-manifest out.json|--no-coverage-manifest] "
                 "[--firmware-path firmware.bin] "
+                "[--bios7-path biosnds7.rom] [--bios9-path biosnds9.rom] "
                 "[--firmware-state-path mutable-firmware.bin] "
                 "[--config game.toml] "
-                "[--screen-layout stacked|separate|book|book-left] "
+                "[--screen-layout stacked|separate|pip|book|book-left] "
                 "[--title-plugin on|off] "
-                "[--fullscreen off|borderless|exclusive] "
+                "[--screen-gap on|off] [--screen-gap-size 1..192] "
+                "[--pip-corner top-left|top-right|bottom-left|bottom-right] "
+                "[--pip-main-screen top|bottom] "
+                "[--fullscreen off|borderless|exclusive] [--start-paused] "
                 "[--adaptive-widescreen none|top|bottom|both] "
-                "[--widescreen-width even:256..448] "
+                "[--widescreen-width 256|320|342|384|448|684] "
                 "[--supersampling 1|2|3|4] "
-                "[--internal-resolution 1..8] "
+                "[--internal-resolution 1..12] "
+                "[--window-scale 1..8] "
+                "[--keyboard-bindings <12 comma-separated SDL scancodes>] "
+                "[--gamepad-bindings <12 comma-separated encoded controls>] "
                 "[--texture-upscale 1|2|4] "
                 "[--texture-filter original|smooth] "
                 "[--texture-sampling nearest|filtered] "
@@ -739,7 +875,7 @@ int main(int argc, char** argv) {
                 "[--mph-bind-<action> <key-or-mouse>] "
                 "[--mph-pad-bind-<action> <pad-button|None>] "
                 "[--startup-mode preserve|manual|automatic] "
-                "[--boot lle|direct] "
+                "[--boot lle|direct|firmware] "
                 "[--generated-firmware] [--identity-mac AA:BB:CC:DD:EE:FF] "
                 "[--player-name NAME] "
                 "[--freebios] "
@@ -763,7 +899,6 @@ int main(int argc, char** argv) {
                 "[--live-overlay-auto-cooldown-ms N] "
                 "[--savestate-dir DIR] [--load-state FILE] "
                 "[--save-state-on-exit FILE] "
-                "[--performance-governor auto|off|stage1|stage2] "
                 "[--force-tier3 | NDS_FORCE_TIER3=1]\n",
                 argv[0]);
             return 0;
@@ -778,6 +913,14 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+
+#if !NDS_REVIEW_INTERFACE
+    if (cli_live_overlay_auto || !cli_live_overlay_command.empty()) {
+        std::fprintf(stderr,
+                     "Source compilation is developer-only; this player loads compiled code.\n");
+        return 1;
+    }
+#endif
 
     if (save_disabled && !cli_save_path.empty()) {
         std::fprintf(stderr,
@@ -827,12 +970,29 @@ int main(int argc, char** argv) {
         }
         return 2;
     }
+    frontend_options.runtime_settings_path = cli_runtime_settings_path;
+    // The game's configuration, then the player's saved choice, then this run's.
+    nds_parse_on_off(nds_runtime_setting(cli_runtime_settings_path, "screen_gap"), &frontend_options.screen_gap);
+    nds_parse_screen_gap_size(nds_runtime_setting(cli_runtime_settings_path, "screen_gap_size"),
+                              &frontend_options.screen_gap_size);
+    for (const auto& [variable, argument, size] : {std::tuple{"NDS_SCREEN_GAP", cli_screen_gap, false},
+                                                   {"NDS_SCREEN_GAP_SIZE", cli_screen_gap_size, true}}) {
+        const char* environment = std::getenv(variable);
+        for (const std::string& value : {std::string(environment ? environment : ""), argument}) {
+            if (value.empty() || (size ? nds_parse_screen_gap_size(value, &frontend_options.screen_gap_size)
+                                       : nds_parse_on_off(value, &frontend_options.screen_gap)))
+                continue;
+            std::fprintf(stderr, "invalid screen gap%s \"%s\" (expected %s)\n", size ? " size" : "", value.c_str(),
+                         size ? "a number of lines from 1 to 192" : "on or off");
+            return 2;
+        }
+    }
     if (const char* value = std::getenv("NDS_SCREEN_LAYOUT")) {
         if (!nds_parse_screen_layout(value,
                                      &frontend_options.screen_layout)) {
             std::fprintf(stderr,
                          "invalid NDS_SCREEN_LAYOUT "
-                         "(expected stacked, separate, book or book-left)\n");
+                         "(expected stacked, separate, pip, book or book-left)\n");
             return 2;
         }
     }
@@ -856,7 +1016,7 @@ int main(int argc, char** argv) {
         if (!nds_parse_widescreen_width(value, &width)) {
             std::fprintf(stderr,
                          "invalid NDS_WIDESCREEN_WIDTH "
-                         "(expected 256, 320, 384, or 448)\n");
+                         "(expected 256, 320, 342, 384, 448, or 684)\n");
             return 2;
         }
         apply_adaptive_width(width);
@@ -883,7 +1043,7 @@ int main(int argc, char** argv) {
                 value, &frontend_options.internal_resolution)) {
             std::fprintf(stderr,
                          "invalid NDS_INTERNAL_RESOLUTION "
-                         "(expected 1..8)\n");
+                         "(expected 1..12)\n");
             return 2;
         }
     }
@@ -895,16 +1055,6 @@ int main(int argc, char** argv) {
                          "(expected 0, 2, 4, or 8)\n");
             return 2;
         }
-    }
-    if (const char* value = std::getenv("NDS_PERFORMANCE_GOVERNOR")) {
-        NdsPerfGovernorMode mode = NdsPerfGovernorMode::Invalid;
-        if (!nds_parse_perf_governor_mode(value, &mode)) {
-            std::fprintf(stderr,
-                         "invalid NDS_PERFORMANCE_GOVERNOR "
-                         "(expected auto, off, stage1, or stage2)\n");
-            return 2;
-        }
-        frontend_options.perf_governor_mode = mode;
     }
     if (const char* value = std::getenv("NDS_FRAME_INTERPOLATION")) {
         if (!nds_parse_frame_interpolation(
@@ -927,7 +1077,7 @@ int main(int argc, char** argv) {
     if (const char* value = std::getenv("NDS_BOOT_MODE")) {
         if (!nds_parse_boot_mode(value, &frontend_options.boot_mode)) {
             std::fprintf(stderr,
-                         "invalid NDS_BOOT_MODE (expected lle or direct)\n");
+                         "invalid NDS_BOOT_MODE (expected lle, direct, or firmware)\n");
             return 2;
         }
     }
@@ -972,7 +1122,12 @@ int main(int argc, char** argv) {
                                  &frontend_options.screen_layout)) {
         std::fprintf(stderr,
                      "invalid --screen-layout "
-                     "(expected stacked, separate, book or book-left)\n");
+                     "(expected stacked, separate, pip, book or book-left)\n");
+        return 2;
+    }
+    if ((!cli_pip_corner.empty() && !nds_parse_pip_corner(cli_pip_corner, &frontend_options.pip_corner)) ||
+        (!cli_pip_main.empty() && !nds_parse_pip_main_screen(cli_pip_main, &frontend_options.pip_main_screen))) {
+        std::fprintf(stderr, "invalid PiP corner or main screen\n");
         return 2;
     }
     if (!cli_adaptive_screens.empty() &&
@@ -988,7 +1143,7 @@ int main(int argc, char** argv) {
         if (!nds_parse_widescreen_width(cli_widescreen_width, &width)) {
             std::fprintf(stderr,
                          "invalid --widescreen-width "
-                         "(expected 256, 320, 384, or 448)\n");
+                         "(expected 256, 320, 342, 384, 448, or 684)\n");
             return 2;
         }
         apply_adaptive_width(width);
@@ -1033,7 +1188,7 @@ int main(int argc, char** argv) {
             cli_internal_resolution,
             &frontend_options.internal_resolution)) {
         std::fprintf(stderr,
-                     "invalid --internal-resolution (expected 1..8)\n");
+                     "invalid --internal-resolution (expected 1..12)\n");
         return 2;
     }
     if (!cli_antialiasing.empty() &&
@@ -1044,16 +1199,6 @@ int main(int argc, char** argv) {
                      "(expected 0, 2, 4, or 8)\n");
         return 2;
     }
-    if (!cli_perf_governor.empty()) {
-        NdsPerfGovernorMode mode = NdsPerfGovernorMode::Invalid;
-        if (!nds_parse_perf_governor_mode(cli_perf_governor.c_str(), &mode)) {
-            std::fprintf(stderr,
-                         "invalid --performance-governor "
-                         "(expected auto, off, stage1, or stage2)\n");
-            return 2;
-        }
-        frontend_options.perf_governor_mode = mode;
-    }
     if (!cli_frame_interpolation.empty() &&
         !nds_parse_frame_interpolation(
             cli_frame_interpolation,
@@ -1063,7 +1208,6 @@ int main(int argc, char** argv) {
                      "(expected off or blend)\n");
         return 2;
     }
-    frontend_options.runtime_settings_path = cli_runtime_settings_path;
     if (!cli_relative_mouse_touch.empty() &&
         !nds_parse_on_off(cli_relative_mouse_touch,
                           &frontend_options.relative_mouse_touch)) {
@@ -1225,7 +1369,7 @@ int main(int argc, char** argv) {
     }
     if (!cli_boot_mode.empty() &&
         !nds_parse_boot_mode(cli_boot_mode, &frontend_options.boot_mode)) {
-        std::fprintf(stderr, "invalid --boot (expected lle or direct)\n");
+        std::fprintf(stderr, "invalid --boot (expected lle, direct or firmware)\n");
         return 2;
     }
     if (!cli_instance_index.empty() &&
@@ -1352,7 +1496,18 @@ int main(int argc, char** argv) {
     //
     // This call also registers the calling thread -- the emu/frontend thread --
     // as the primary sampling target.
+    if (nds_guest_jobs_start(runtime_guest_job_profile_sources(),
+                             std::getenv("NDS_GUEST_JOB_PROFILE_OUTPUT")))
+        nds_hostprof_set_guest_capture(nds_guest_jobs_capture);
     nds_hostprof_start();
+    struct GuestProfileShutdown {
+        ~GuestProfileShutdown() {
+            nds_hostprof_stop();
+            nds_hostprof_set_guest_capture(nullptr);
+            if (!nds_guest_jobs_finish())
+                std::fprintf(stderr, "[guest-jobs] failed to write profile\n");
+        }
+    } guest_profile_shutdown;
 
     // Resolve the network config to backend-ready numeric form. Provider
     // name -> table lookup, optional dns_server string -> IPv4, matching
@@ -1526,19 +1681,28 @@ int main(int argc, char** argv) {
                          "faithful unbounded path.\n");
     }
 
+    if (frontend_options.capture.enabled) {
+#if defined(_WIN32)
+        _putenv_s("NDS_3D_RENDERER", "soft");
+#else
+        setenv("NDS_3D_RENDERER", "soft", 1);
+#endif
+    }
     const NdsGpu3dRendererPolicy renderer_policy =
         nds_gpu3d_renderer_policy();
     if (renderer_policy == NdsGpu3dRendererPolicy::Invalid) {
         std::fprintf(stderr,
                      "invalid NDS_3D_RENDERER "
-                     "(expected auto, soft, or compute)\n");
+                     "(expected auto, soft, or %s)\n",
+                     nds_gpu3d_compiled_accelerated_backend());
         return 2;
     }
     if (renderer_policy == NdsGpu3dRendererPolicy::Compute &&
         !nds_gpu3d_compute_renderer_built()) {
         std::fprintf(stderr,
-            "NDS_3D_RENDERER=compute requested but this runner was "
-            "built without NDS_ENABLE_COMPUTE_RENDERER\n");
+            "NDS_3D_RENDERER=%s requested but this runner was "
+            "built without NDS_ENABLE_COMPUTE_RENDERER\n",
+            nds_gpu3d_compiled_accelerated_backend());
         return 2;
     }
     const bool compute_preferred =
@@ -1546,7 +1710,7 @@ int main(int argc, char** argv) {
         nds_gpu3d_compute_renderer_built();
     std::fprintf(stderr, "[gpu3d] renderer policy: %s (preferred: %s)\n",
                  nds_gpu3d_renderer_policy_name(renderer_policy),
-                 compute_preferred ? "OpenGL 4.3 compute"
+                 compute_preferred ? nds_gpu3d_compiled_accelerated_backend()
                                    : "threaded software");
     for (const char* name : {
              "NDS_COMPUTE_READBACK_OVERLAP",
@@ -1695,8 +1859,8 @@ int main(int argc, char** argv) {
             a9.size(), gba::sha1(a9.data(), a9.size()).hex().c_str(),
             a7.size(), gba::sha1(a7.data(), a7.size()).hex().c_str());
     } else {
-        a9 = read_file(dir + "/biosnds9.rom");
-        a7 = read_file(dir + "/biosnds7.rom");
+        a9 = read_file(cli_bios9_path.empty() ? dir + "/biosnds9.rom" : cli_bios9_path);
+        a7 = read_file(cli_bios7_path.empty() ? dir + "/biosnds7.rom" : cli_bios7_path);
     }
     std::vector<uint8_t> fw;
     if (frontend_options.generated_firmware) {
@@ -1746,10 +1910,10 @@ int main(int argc, char** argv) {
         // Already synthesized and reported above; nothing to verify.
     } else if (cli_firmware_path.empty()) {
         ok = ok & verify(fw, "ae22de59fbf3f35ccfbeacaeba6fa87ac5e7b14b", "firmware");
-    } else if (fw.size() != 262144u) {
+    } else if (!nds_firmware_image_size_valid(fw.size())) {
         std::fprintf(stderr,
-            "refusing to start: --firmware-path %s has %zu bytes, expected 262144\n",
-            cli_firmware_path.c_str(), fw.size());
+            "refusing to start: --firmware-path %s has %zu bytes; %s\n",
+            cli_firmware_path.c_str(), fw.size(), kNdsFirmwareImageSizeMessage);
         return 1;
     } else {
         std::fprintf(stderr,
@@ -1758,6 +1922,10 @@ int main(int argc, char** argv) {
             gba::sha1(fw.data(), fw.size()).hex().c_str());
     }
     if (!ok) { std::fprintf(stderr, "refusing to start: dump verification failed\n"); return 1; }
+    // The selected original is the mod target; the mutable console profile
+    // is runtime state and must not change that identity.
+    const auto firmware_original = rom.empty() && !frontend_options.generated_firmware
+        ? fw : std::vector<uint8_t>{};
     if (!cli_firmware_state_path.empty()) {
         std::string state_error;
         const NdsFirmwareStateLoadResult state_result =
@@ -1782,6 +1950,14 @@ int main(int argc, char** argv) {
         rom_sha1 = gba::sha1(rom.data(), rom.size()).hex();
         std::fprintf(stderr, "[load] cartridge: %zu bytes, SHA-1 %s\n",
                      rom.size(), rom_sha1.c_str());
+#if defined(NDS_PLATFORM_EXTENSION)
+        if (std::string refused; !nds_platform_extension().accept(rom.data(), rom.size(), rom_sha1, &refused)) {
+            std::fprintf(stderr, "refusing to start: %s: %s\n", nds_platform_extension().id, refused.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[platform] %s\n", nds_platform_extension().id);
+        save_disabled = true;  // no cartridge: saves belong to the extension
+#endif
         if (!frontend_options.expected_rom_sha1.empty() &&
             rom_sha1 != frontend_options.expected_rom_sha1) {
             std::fprintf(stderr,
@@ -1792,6 +1968,69 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    std::string execution_error;
+    if(!rom.empty() || !firmware_original.empty()) {
+        const auto catalog=cli_runtime_settings_path.empty()
+            ? std::filesystem::path("mods")
+            : std::filesystem::path(cli_runtime_settings_path).parent_path()/"mods";
+        const bool firmware_title = rom.empty();
+        const char* input_id = frontend_options.title_id.empty()
+            ? "nds-firmware" : frontend_options.title_id.c_str();
+        const auto original = firmware_title
+            ? (cli_firmware_path.empty() ? dir + "/firmware.bin" : cli_firmware_path) : rom_path;
+        if(!nds_mods_initialize(catalog,original,firmware_title ? firmware_original : rom,
+                                execution_error,firmware_title ? input_id : nullptr)) {
+            std::fprintf(stderr,"refusing to start: mods: %s\n",execution_error.c_str());return 1;
+        }
+    }
+    if (!nds_execution_model_select(cli_execution_model, rom_sha1, execution_error)) {
+        std::fprintf(stderr, "refusing to start: %s\n", execution_error.c_str());
+        return 1;
+    }
+    NdsServiceProfileRequest service_request;
+    service_request.performance = nds_performance_execution();
+    service_request.offline_arm7_env = std::getenv("NDS_OFFLINE_ARM7");
+    service_request.whole_assets_env = std::getenv("NDS_WHOLE_ASSETS");
+#if !defined(NDS_OFFLINE_ARM7)
+    service_request.offline_arm7_env = "0";
+#endif
+#if !defined(NDS_WHOLE_ASSETS)
+    service_request.whole_assets_env = "0";
+#endif
+    service_request.network = resolved_network.enabled;
+    service_request.wfc = resolved_network.wfc_enabled;
+    service_request.local_wireless = resolved_network.local_wireless_enabled;
+    service_request.replay = resolved_network.backend == NdsNetBackendKind::Replay;
+    const NdsServiceProfile service_profile = nds_service_profile_select(service_request);
+    std::fprintf(stderr, "[execution] services: offline-arm7=%s whole-assets=%s (%s)\n",
+                 service_profile.offline_arm7 ? "requested" : "off",
+                 service_profile.whole_assets ? "requested" : "off",
+                 service_request.network || service_request.wfc ||
+                 service_request.local_wireless || service_request.replay
+                     ? "connected: original ARM7 driver" : "offline");
+#if defined(NDS_OFFLINE_ARM7)
+    // Connected profiles keep the original ARM7 wireless/WFC driver; the rest
+    // of the performance model (native ARM9/ARM7, geometry, HLE, assets) stays.
+    const bool offline_requested=service_profile.offline_arm7;
+    if (!nds_offline_arm7_configure(rom_sha1,offline_requested,&execution_error) && offline_requested) {
+        std::fprintf(stderr, "refusing to start offline services: %s\n", execution_error.c_str());
+        return 1;
+    }
+#endif
+#if defined(NDS_WHOLE_ASSETS)
+    if(!nds_assets::configure(rom_sha1.c_str(),service_profile.whole_assets)){
+        std::fprintf(stderr,"refusing to start whole asset services for this image\n");return 1;
+    }
+#endif
+    std::string mod_identity;
+    constexpr char mod_hex[]="0123456789abcdef";
+    for(size_t i=0;i<32;++i) {
+        const uint8_t byte=nds_mods_identity()[i];
+        mod_identity+=mod_hex[byte>>4];mod_identity+=mod_hex[byte&15];
+    }
+    const std::string execution_build_id = std::string(NDS_RUNNER_BUILD_ID) +
+        "-" + nds_execution_model_identity()+"-mods-"+mod_identity;
+    std::fprintf(stderr, "[execution] %s\n", nds_execution_model_identity());
     std::string save_path;
     if (!rom.empty() && !save_disabled) {
         if (!cli_save_path.empty()) {
@@ -1807,7 +2046,7 @@ int main(int argc, char** argv) {
             ? std::string()
             : std::filesystem::path(rom_path).filename().string();
     nds_diagnostics_set_identity(rom_sha1.c_str(), rom_name.c_str(),
-                                 NDS_RUNNER_BUILD_ID);
+                                 execution_build_id.c_str());
     // Savestate identity: build-exact, unless NDS_SAVESTATE_BUILD_ID
     // overrides it (see the frontend's savestate directory below); the debug
     // server's state_save/state_load and the window share it, so a state
@@ -1816,8 +2055,15 @@ int main(int argc, char** argv) {
     const std::string savestate_build_id =
         (savestate_id_override && savestate_id_override[0])
             ? savestate_id_override
-            : NDS_RUNNER_BUILD_ID;
+            : execution_build_id;
     debug_set_savestate_identity(savestate_build_id, rom_sha1);
+    frontend_options.savestate_build_id = savestate_build_id;
+    frontend_options.savestate_rom_sha1 = rom_sha1;
+    nds_arm9_native_prepare_initialize(rom_sha1);
+#if defined(NDS_MPH_SUBMIT_HLE)
+    if (mph_submit::initialize(rom_sha1.c_str()))
+        std::fprintf(stderr, "[hle] MPH submission selected at build time (mph-submit-hle-v3)\n");
+#endif
     {
         // The built-in title plugin (opt-in presentation/input layer) is on
         // by default for its own cartridge; --title-plugin off (or
@@ -1839,7 +2085,11 @@ int main(int argc, char** argv) {
 #endif
 #if defined(NDS_MKDS_HLE)
     if (mkds_hle::initialize(rom_sha1.c_str())) {
+#if defined(NDS_MKDS_STREAM_HLE)
+        std::fprintf(stderr, "[hle] MKDS native vector math and streaming LZ jobs selected at build time\n");
+#else
         std::fprintf(stderr, "[hle] MKDS native vector math selected at build time\n");
+#endif
     }
 #endif
     if ((!cli_savestate_dir.empty() || !cli_load_state.empty() ||
@@ -1862,6 +2112,11 @@ int main(int argc, char** argv) {
         frontend_options.savestate_build_id = savestate_build_id;
         frontend_options.savestate_rom_sha1 = rom_sha1;
     }
+    if (!nds_pip_swap_allowed(frontend_options) &&
+        frontend_options.pip_main_screen != NdsPipMainScreen::Top) {
+        std::fprintf(stderr, "This title keeps the top screen as the main PiP screen.\n");
+        return 2;
+    }
     nds_diagnostics_set_versions(NDS_FRAMEWORK_VERSION, NDS_GAME_VERSION);
     std::string rom_game_code;
     uint32_t rom_revision = 0;
@@ -1882,6 +2137,10 @@ int main(int argc, char** argv) {
     // with no flags produces one. Prefer the save's directory (the launcher
     // keeps it next to the ROM), then the ROM's, then the working directory.
     std::string coverage_manifest_path;
+    // Live compilation also consumes resident snapshots when disk dumps are
+    // disabled. Their ROM/build identity is independent of diagnostic output.
+    coverage_manifest_set_identity(rom_sha1.c_str(), rom_name.c_str(),
+                                   NDS_RUNNER_BUILD_ID);
     if (!coverage_manifest_disabled) {
         if (!cli_coverage_manifest.empty()) {
             coverage_manifest_path = cli_coverage_manifest;
@@ -1979,10 +2238,9 @@ int main(int argc, char** argv) {
         cli_live_overlay_auto_cooldown_ms == 0u) {
         cli_live_overlay_auto_cooldown_ms = 60000u;
     }
-    // Resolve which compiler fills tier-3 gaps before configuring. A shipped
-    // build has no --live-overlay-command (the launcher only supplies one when
-    // it finds a dev provider checkout plus gcc), so AUTO lands on the bundled
-    // tcc toolchain staged beside the exe by tools/make_release.ps1.
+    // Player binaries load precompiled shards; external source compilation
+    // belongs to the developer workflow, never the normal launcher.
+#if NDS_REVIEW_INTERFACE
     {
         const LiveOverlayBackend want =
             parse_live_overlay_backend(std::getenv("NDS_LIVE_OVERLAY_BACKEND"));
@@ -2011,6 +2269,7 @@ int main(int argc, char** argv) {
             }
         }
     }
+#endif
     live_overlay_configure(cli_live_overlay_enable, cli_live_overlay_auto,
                            cli_live_overlay_activation_delay_ms,
                            cli_live_overlay_auto_delay_ms,
@@ -2049,6 +2308,11 @@ int main(int argc, char** argv) {
             nds_adaptive_screens_name(frontend_options.adaptive_supported));
         return 2;
     }
+    // Shared title data selects the existing SM64 presentation hook without
+    // depending on its retired private bank-registration build path.
+    sm64ds_wide_policy = sm64ds_wide_policy ||
+        (rom_sha1 == "1367529f2cb23e76ef295cb1727333ae8f0a6cd7" &&
+         frontend_options.adaptive_guest_culling);
     bool adaptive_sky_repair = true;
     if (const char* value = std::getenv("NDS_ADAPTIVE_SKY_REPAIR")) {
         if (value[0] == '0' && value[1] == '\0')
@@ -2075,7 +2339,16 @@ int main(int argc, char** argv) {
     nds_gpu2d_set_adaptive_hud_anchor(
         frontend_options.adaptive_hud_anchor &&
         (frontend_options.adaptive_screens & NDS_ADAPTIVE_TOP) != 0u,
-        frontend_options.adaptive_hud_center_width);
+        frontend_options.adaptive_hud_center_width,
+        frontend_options.adaptive_hud_gap_fill);
+    {
+        NdsGpu2dHudGap hud_gap{};
+        std::copy_n(frontend_options.adaptive_hud_gap_source, 2,
+                    hud_gap.source);
+        std::copy_n(frontend_options.adaptive_hud_gap_scroll_x, 4,
+                    hud_gap.scroll_x);
+        nds_gpu2d_set_adaptive_hud_gap(hud_gap);
+    }
     nds_gpu2d_set_adaptive_center_native(
         frontend_options.adaptive_center_native &&
         (frontend_options.adaptive_screens & NDS_ADAPTIVE_TOP) != 0u);
@@ -2085,13 +2358,20 @@ int main(int argc, char** argv) {
             : 0u);
     nds_title_patches_set_sm64ds_adaptive(
         sm64ds_wide_policy &&
-        (frontend_options.adaptive_screens & NDS_ADAPTIVE_TOP) != 0u);
+        (frontend_options.adaptive_screens & NDS_ADAPTIVE_TOP) != 0u,
+        rom_sha1 == "1367529f2cb23e76ef295cb1727333ae8f0a6cd7");
     nds_title_patches_set_mph_mouse_aim(mph_mouse_aim_policy);
+    nds_title_patches_set_mkds_adaptive(
+        rom_sha1 == "691e00d9a5dd80b04f80cc7559503e8b06848785" &&
+        adaptive_guest_culling &&
+        (frontend_options.adaptive_screens & NDS_ADAPTIVE_TOP) != 0u,
+        frontend_options.adaptive_max_width[0]);
     nds_title_patches_set_mph_adventure_wide(
         rom_sha1 == "90164d1ac127ee5f9815ea4ae7de798c7b5fc629" &&
             adaptive_guest_culling &&
             (frontend_options.adaptive_screens & NDS_ADAPTIVE_TOP) != 0u,
-        frontend_options.adaptive_max_width[0]);
+        frontend_options.adaptive_max_width[0],
+        rom_sha1 == "90164d1ac127ee5f9815ea4ae7de798c7b5fc629");
     nds_title_patches_set_mph_adaptive(
         rom_sha1 == "90164d1ac127ee5f9815ea4ae7de798c7b5fc629" &&
         (frontend_options.adaptive_screens & NDS_ADAPTIVE_TOP) != 0u);
@@ -2156,13 +2436,15 @@ int main(int argc, char** argv) {
         bus_load_arm7_bios(a7.data(), (uint32_t)a7.size());
         cp15_reset();
         nds_io_reset();
-        nds_io_load_firmware(fw.data(), (uint32_t)fw.size());
+        nds_io_reset_firmware(fw.data(), (uint32_t)fw.size());
+#if !defined(NDS_PLATFORM_EXTENSION)
         if (!rom.empty() && !nds_io_load_cartridge(
                 rom.data(), static_cast<uint32_t>(rom.size()),
                 a7.data(), static_cast<uint32_t>(a7.size()))) {
             std::fprintf(stderr, "refusing to boot: cartridge initialization failed\n");
             std::exit(1);
         }
+#endif
         runtime_init(nullptr);
         live_overlay_runtime_reset();
         runtime_trace_reset();
@@ -2177,10 +2459,12 @@ int main(int argc, char** argv) {
             nds_register_dispatch(NDS_ARM7, g_dispatch_freebios_arm7,
                                   g_dispatch_freebios_arm7_len, 0x00000000u);
         } else {
+#if defined(NDS_RETAIL_BIOS_BANKS)
             nds_register_dispatch(NDS_ARM9, g_dispatch_arm9_bios,
                                   g_dispatch_arm9_bios_len, 0xFFFF0000u);
             nds_register_dispatch(NDS_ARM7, g_dispatch_arm7_bios,
                                   g_dispatch_arm7_bios_len, 0x00000000u);
+#endif
         }
 #ifndef NDS_BOOTSTRAP_FIRMWARE
         nds_register_dispatch(NDS_ARM9, g_dispatch_fw_arm9_early,
@@ -2304,12 +2588,40 @@ int main(int argc, char** argv) {
         // Reset both cores: SVC mode, IRQ+FIQ masked, ARM state, reset vector.
         const uint32_t reset_cpsr = 0x13u | CPSR_I_BIT | CPSR_F_BIT;
         scheduler_init();
+#if defined(NDS_OFFLINE_ARM7)
+        nds_offline_arm7_reset();
+#endif
+#if defined(NDS_PLATFORM_EXTENSION)
+        (void)reset_cpsr;
+        nds_platform_restarted();
+        RunnerDirectBootMachine platform_machine;
+        std::string platform_error = "no image: use --rom";
+        if (rom.empty() || !nds_platform_extension().start(platform_machine, rom.data(), rom.size(),
+                cli_save_path.empty() ? (std::filesystem::path(dir) / "saves").string() : cli_save_path,
+                &platform_error)) {
+            std::fprintf(stderr, "refusing to boot: %s: %s\n", nds_platform_extension().id, platform_error.c_str());
+            std::exit(1);
+        }
+#else
         scheduler_reset_cpu(0, 0xFFFF0000u, reset_cpsr);  // ARM9
         scheduler_reset_cpu(1, 0x00000000u, reset_cpsr);  // ARM7
+#endif
+
+        if (frontend_options.boot_mode == NdsBootMode::Firmware) {
+            RunnerDirectBootMachine machine;
+            std::string error;
+            if (!rom.empty() || !nds_firmware_boot(machine, fw, a7, &error)) {
+                std::fprintf(stderr, "refusing to boot firmware: %s\n",
+                             rom.empty() ? error.c_str() : "remove the game cartridge");
+                std::exit(1);
+            }
+            std::fprintf(stderr, "[boot] host firmware bootstrap loaded original ARM9 and ARM7 stages\n");
+        }
 
         // Opt-in direct boot (beads-yjp.15): establish the post-firmware
         // machine state and start the cartridge binaries immediately. Any
         // failure is a refusal, never a fallback to another boot path.
+#if !defined(NDS_PLATFORM_EXTENSION)
         if (frontend_options.boot_mode == NdsBootMode::Direct) {
             if (rom.empty()) {
                 std::fprintf(stderr,
@@ -2336,8 +2648,8 @@ int main(int argc, char** argv) {
             inputs.rom_size = static_cast<uint32_t>(rom.size());
             inputs.secure_area =
                 has_secure_area ? secure_area.data() : nullptr;
-            inputs.firmware = fw.data();
-            inputs.firmware_size = static_cast<uint32_t>(fw.size());
+            inputs.firmware = nds_firmware_bytes();
+            inputs.firmware_size = nds_firmware_size();
             inputs.cart_chip_id = nds_cart_chip_id();
             // FreeBIOS has no Nintendo logo, so direct boot copies the
             // cartridge's into the ARM9 BIOS image (DS<->GBA comm reads it).
@@ -2353,11 +2665,53 @@ int main(int argc, char** argv) {
                                  "entry state established, firmware not "
                                  "executed\n");
         }
+#endif
+        std::string mod_error;
+        if(!nds_mods_activate(mod_error)) {
+            std::fprintf(stderr,"refusing to boot: mods: %s\n",mod_error.c_str());
+            std::exit(1);
+        }
         nds_gpu3d_set_threaded(gpu3d_threaded);
         nds_gpu2d_set_threaded(gpu2d_threaded, gpu2d_workers);
         nds_gpu2d_set_adaptive_workers(gpu2d_adaptive_workers);
     };
     boot();
+    auto reset_machine = [&]() {
+#if defined(NDS_OFFLINE_ARM7)
+        if (nds_offline_arm7_reset_pending()) {
+            // Retail OS_ResetSystem writes this caller parameter before its
+            // PXI reset notification. Warm reboot returns to the cartridge.
+            const uint32_t parameter=bus_device_read32(9,0x027ffc20u);
+            const auto mode=frontend_options.boot_mode;
+            frontend_options.boot_mode=NdsBootMode::Direct;
+            boot();
+            frontend_options.boot_mode=mode;
+            bus_device_write32(9,0x027ffc20u,parameter,0);
+            return;
+        }
+#endif
+        boot();
+    };
+
+    if (!interactive) {
+        // The SDL frontend normally selects the raster width. Serve/headless
+        // runs need the same selection before creating their hidden context;
+        // otherwise --widescreen-width silently leaves them at native width.
+        uint16_t output_width = 256;
+        for (unsigned screen = 0; screen < 2; ++screen) {
+            const unsigned bit = 1u << screen;
+            if (frontend_options.adaptive_screens &
+                frontend_options.adaptive_supported & bit) {
+                output_width = std::max(
+                    output_width, frontend_options.adaptive_max_width[screen]);
+            }
+        }
+        if (!nds_gpu3d_set_output_width(output_width)) {
+            std::fprintf(stderr, "headless adaptive 3D width %u is unavailable\n",
+                         static_cast<unsigned>(output_width));
+            return 1;
+        }
+    }
 
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     // Interactive mode creates the hidden context only after its visible SDL
@@ -2381,21 +2735,30 @@ int main(int argc, char** argv) {
     if (!interactive)
         nds_frontend_apply_texture_options(frontend_options);
     if (!interactive && !nds_compute_host_start()) return 1;
+    if (!interactive && nds_survivor_host_requested() && nds_compute_host_active()) {
+        const auto adaptive=frontend_options.adaptive_screens&frontend_options.adaptive_supported;
+        nds_gpu2d_set_survivor_widths(
+            (adaptive & NDS_ADAPTIVE_TOP)?frontend_options.adaptive_max_width[0]:256,
+            (adaptive & NDS_ADAPTIVE_BOTTOM)?frontend_options.adaptive_max_width[1]:256);
+        if(!nds_survivor_host_start())
+            std::fprintf(stderr,"[gpu3d] CPU survivor presentation unavailable; using existing renderer\n");
+    }
 #endif
 
+    nds_path_audit_configure(frontend_options);
     if (interactive) {
-        // The per-access deep-trace payloads (bus ring, mem_r/mem_w events,
-        // per-insn register images) default OFF in play mode for real-time
-        // headroom — the B3 inline bus fast path engages while they are off.
-        // The play-mode TCP surface below can re-arm them on demand
-        // (`deep_trace` command); event counters always advance.
-        runtime_set_deep_trace(0);
+        // Development rings record from startup. Player builds have neither
+        // rings nor a listener; the shared engine build profile owns both.
         // Play-mode debug surface (sibling-recomp model): an I/O thread owns
         // the socket, commands execute on the frontend thread between frames
         // via debug_pump(). Execution stays frontend-owned (run_to_* are
         // rejected); queries, rings, and touch/keys injection are live.
-        debug_set_reset_fn(boot);
+        debug_set_reset_fn(reset_machine);
         debug_pump_start(port);
+#if defined(NDS_DEEP_TRACE_SWITCH)
+        // Off in play: RAM accesses then take the inline path.
+        runtime_set_deep_trace(0);
+#endif
         std::fprintf(stderr, "[run] interactive SDL mode from reset\n");
         const int rc = nds_run_interactive_frontend(frontend_options);
         debug_pump_stop();
@@ -2403,23 +2766,26 @@ int main(int argc, char** argv) {
         // written the hostprof bundle), so the dump covers the whole session
         // including its last frames.
         nds_hostprof_stop();
+        nds_hostprof_set_guest_capture(nullptr);
+        const bool guest_profile_ok = nds_guest_jobs_finish();
+        if (!guest_profile_ok)
+            std::fprintf(stderr, "[guest-jobs] failed to write profile\n");
         const bool save_ok = nds_io_flush_cartridge_save();
         const bool firmware_ok = nds_io_flush_firmware_save();
         write_coverage_manifest();
-        return rc != 0 ? rc : (save_ok && firmware_ok) ? 0 : 1;
+#if defined(NDS_PLATFORM_EXTENSION)
+        if (const int code = finish_platform()) return code;
+#endif
+        return rc != 0 ? rc : (save_ok && firmware_ok && guest_profile_ok) ? 0 : 1;
     }
 
     if (serve) {
-        // Optional: NDS_DEEP_TRACE=0 drops the per-access payloads (bus
-        // ring, mem_r/mem_w events, per-insn register images) in serve
-        // mode too — the bus fast path then engages exactly as in the
-        // interactive frontend. Used to prove fast-path execution
-        // equivalence under the G3 byte-lock and for honest serve-mode
-        // perf A/B (deep trace otherwise masks bank/bus wins).
+#if defined(NDS_DEEP_TRACE_SWITCH)
         if (const char* dt = std::getenv("NDS_DEEP_TRACE"))
             if (dt[0] == '0' && dt[1] == '\0') runtime_set_deep_trace(0);
+#endif
         std::fprintf(stderr, "[run] debug server mode from reset\n");
-        debug_set_reset_fn(boot);
+        debug_set_reset_fn(reset_machine);
         debug_serve(port);
         dump_replay_status();
         const bool save_ok = nds_io_flush_cartridge_save();
@@ -2431,6 +2797,9 @@ int main(int argc, char** argv) {
         const bool compute_failed = false;
 #endif
         write_coverage_manifest();
+#if defined(NDS_PLATFORM_EXTENSION)
+        if (const int code = finish_platform()) return code;
+#endif
         return (compute_failed || !save_ok || !firmware_ok) ? 1 : 0;
     }
 
@@ -2468,5 +2837,8 @@ int main(int argc, char** argv) {
     const bool save_ok = nds_io_flush_cartridge_save();
     const bool firmware_ok = nds_io_flush_firmware_save();
     write_coverage_manifest();
+#if defined(NDS_PLATFORM_EXTENSION)
+    if (const int code = finish_platform()) return code;
+#endif
     return (compute_failed || !save_ok || !firmware_ok) ? 1 : 0;
 }

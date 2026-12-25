@@ -1,3 +1,4 @@
+#include "display_limits.h"
 // Bridge between the runner and the vendored melonDS GPU3D device model.
 // Owns the melonDS::NDS shim instance and implements the shim interfaces
 // declared in runner/vendor/melonds/{NDS.h, GPU.h, Platform.h} in terms of
@@ -5,16 +6,20 @@
 // slots). The vendored translation units are unmodified melonDS 1.0rc.
 
 #include "gpu3d.h"
+#include "headroom.h"
 #include "host_profile.h"
 #include "nds_title_plugin.h"
+#include "cpu_render_handoff.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -22,26 +27,72 @@
 
 #include "io.h"
 #include "gpu2d.h"
+#include "gpu3d_survivors.h"
 #include "scheduler.h"
 #include "savestate.h"
 #include "state.h"
+#include "title_patches.h"
 #include "vram.h"
 #include "net/net_ring.h"
 #include "emu_profile.h"
 
 #include "NDS.h"
 #include "GPU3D_Soft.h"
+#if defined(NDS_MKDS_MODEL_HLE)
+#include "hle_mkds_model.h"
+#endif
+#if defined(NDS_NATIVE_3D)
+#include "native_3d.h"
+#include "native_3d_raster.h"
+#endif
+#if defined(NDS_GX_COMMAND_CACHE)
+#include "GPU3D_CommandBatch.h"
+#endif
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
+#if defined(NDS_USE_NATIVE_GL)
+#include "GPU3D_OpenGL.h"
+#include "melonds_compute/CaptureReference.h"
+using NdsAcceleratedRenderer = melonDS::GLRenderer;
+#else
 #include "GPU3D_Compute.h"
+using NdsAcceleratedRenderer = melonDS::ComputeRenderer;
+#endif
 #include "ComputeHost.h"
 #include "melonds_compute/TextureUpscale.h"
+#include "melonds_compute/CpuSurvivorHost.h"
 #endif
 
 namespace {
 
 melonDS::NDS g_nds;
+uint64_t g_headroom_readback_bytes=0;
+#if defined(NDS_NATIVE_3D)
+nds_native_3d::Service g_native_3d;
+void native_3d_irq() {
+    if (g_native_3d.IRQAsserted()) nds_raise_irq(0, 1u << 21);
+}
+void native_3d_latch() {
+    auto& g = g_nds.GPU.GPU3D;
+    nds_native_3d_raster(g_native_3d.Display(), g, g.GetGuestWideProjection());
+    nds_native_3d_latch_registers(g);
+}
+#endif
+#if defined(NDS_USE_NATIVE_GL)
+// Survives host renderer/HD-scale reconstruction; only guest reset/load or a
+// new guest render job replaces it.
+melonDS::CaptureReference g_capture_reference;
+void latch_capture_reference() {
+    if (g_nds.GPU.GPU3D.IsRendererAccelerated())
+        g_capture_reference.Latch(g_nds.GPU);
+    else
+        g_capture_reference.Reset();
+}
+#endif
+#if defined(NDS_GX_COMMAND_CACHE)
+melonDS::CommandBatch::Cache g_command_cache;
+#endif
 
-int g_log_budget = 64;
+std::atomic<int> g_log_budget{64};
 bool g_soft_threaded = false;
 
 // Last VRAM texture generation reflected into each flat view (0 = never
@@ -89,8 +140,11 @@ bool validate_gpu3d_device(const melonDS::GPU3D& gpu,
         gpu.PosMatrixStackPointer > 63 ||
         gpu.TexMatrixStackPointer < 0 ||
         gpu.TexMatrixStackPointer > 1 ||
-        gpu.MatrixMode > 3u ||
-        gpu.VertexNumInPoly > 10u || gpu.ExecParamCount > 32u ||
+        gpu.MatrixMode > 3u || gpu.PolygonMode > 3u ||
+        // VertexNum is the cumulative total since BEGIN, not an array index.
+        // These two cursors index their buffers before the next increment.
+        gpu.VertexNumInPoly >= std::size(gpu.TempVertexBuffer) ||
+        gpu.ExecParamCount >= std::size(gpu.ExecParams) ||
         gpu.ParamCount > 32u || gpu.TotalParams > 32u)
         return fail("savestate GPU3D command state is invalid");
     // VertexNum is not checked: it counts every vertex since BEGIN_VTXS
@@ -123,22 +177,19 @@ bool validate_gpu3d_device(const melonDS::GPU3D& gpu,
     return true;
 }
 
-// Internal-resolution (HD) multiplier for the accelerated renderer. 8x of a
-// 448-wide adaptive raster is 3584x1536. The compute renderer's tile
-// buffers grow with the square of it (three of 64 * 4 bytes a work tile:
-// about 1 GB at 8x and 448 wide, a quarter of that at 4x), and a work
-// descriptor numbers a variant's work tiles in 21 bits, which that raster
-// outgrows past 9x: hence the cap.
-constexpr uint8_t kMaxInternalScale = 8u;
+// Internal-resolution (HD) multiplier for the accelerated renderer. 12x of a
+// 448-wide adaptive raster is 5376x2304. Render targets grow quadratically;
+// larger scales are elective and the native/default scale remains unchanged.
+constexpr uint8_t kMaxInternalScale = 12u;
 uint8_t g_internal_scale = 1u;
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
-bool g_display_readback_latency = false;
 bool g_compute_rendered_frame = false;
 bool g_compute_readback_pending = false;
 bool g_compute_frame_ready = false;
+bool g_compute_display_deferred = false;
 bool g_compute_shader_setup_failed = false;
 bool g_compute_runtime_failed = false;
-constexpr uint32_t kComputeMaxWidth = 448u;
+constexpr uint32_t kComputeMaxWidth = kNdsMaxAdaptiveWidth;
 uint32_t g_compute_zero_line[kComputeMaxWidth] = {};
 uint32_t g_compute_frame[kComputeMaxWidth * 192u] = {};
 uint32_t g_compute_attr_frame[kComputeMaxWidth * 192u] = {};
@@ -276,6 +327,7 @@ void compute_readback_failed(const char* stage) {
     g_compute_rendered_frame = false;
     g_compute_readback_pending = false;
     g_compute_frame_ready = false;
+    g_compute_display_deferred = false;
     if (!g_compute_runtime_failed) {
         std::fprintf(stderr, "[gpu3d] compute frame %s failed\n", stage);
         g_compute_runtime_failed = true;
@@ -284,6 +336,9 @@ void compute_readback_failed(const char* stage) {
 }
 
 void compute_submit_readback() {
+    if (nds_cpu_render_on_worker()) {
+        nds_cpu_render_main([] { compute_submit_readback(); }); return;
+    }
     if (!g_compute_rendered_frame || g_compute_readback_pending) return;
     const auto start = profiling() ? ProfileClock::now()
                                    : ProfileClock::time_point{};
@@ -331,13 +386,37 @@ void compute_submit_readback() {
         return;
     }
     g_compute_readback_pending = true;
+    g_headroom_readback_bytes+=uint64_t(g_nds.GPU.GPU3D.GetRenderWidth())*192u*4u;
+}
+
+// Publish the native display job while CPU simulation can still overlap it.
+// Readback used to provide this kick implicitly; GPU-only presentation must
+// not leave the whole raster command chain buffered until the final swap.
+void compute_publish_display_frame() {
+    if (!g_compute_rendered_frame) return;
+    if (nds_gpu2d_survivors_enabled()) {
+        // CPU layer production never consumes ordinary 3D pixels. Submit
+        // early, then read back only when capture or an explicit observer asks.
+        g_compute_display_deferred = false;
+        glFlush();
+        return;
+    }
+    if (nds_gpu2d_requires_3d_readback()) {
+        if (compute_readback_overlap())
+            compute_submit_readback();
+    } else {
+        glFlush();
+    }
 }
 
 void compute_finish_readback() {
+    if (nds_cpu_render_on_worker()) {
+        nds_cpu_render_main([] { compute_finish_readback(); }); return;
+    }
     if (!g_compute_readback_pending) return;
-    // ALWAYS-ON: this stall is precisely the quantity governor stage 1 moves
-    // off the frame's critical path, so it cannot live behind NDS_PROFILE_GPU.
-    // One clock pair per frame is free next to the fence wait it brackets.
+    // ALWAYS-ON: the frame-latency trace reads this stall in every build, so
+    // it cannot live behind NDS_PROFILE_GPU. One clock pair per frame is free
+    // next to the fence wait it brackets.
     const auto readback_start = ProfileClock::now();
     const auto start = profiling() ? readback_start
                                    : ProfileClock::time_point{};
@@ -407,7 +486,29 @@ void compute_finish_readback() {
         return;
     }
     g_compute_frame_ready = true;
+    g_compute_display_deferred = false;
 }
+
+#if !defined(NDS_USE_NATIVE_GL)
+// Private qualification selector. The normal shader/renderer path is retained
+// until the complete native-capture/display job is qualified per game.
+bool compute_native_capture_first() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NDS_COMPUTE_NATIVE_CAPTURE_FIRST");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+bool compute_native_capture_required() {
+    return compute_readback_overlap() && nds_gpu2d_requires_3d_readback();
+}
+
+void compute_native_capture_ready() {
+    g_compute_rendered_frame = true;
+    compute_submit_readback();
+}
+#endif
 #endif
 
 bool profiling() {
@@ -462,6 +563,7 @@ void NDS::GXFIFOUnstall() { nds_gxfifo_set_stall(false); }
 
 bool GPU::MakeVRAMFlat_TextureCoherent(
     NonStupidBitField<512*1024/VRAMDirtyGranularity>& dirty) noexcept {
+    if (FrozenTextureViews) return false;
     const uint64_t gen = nds_vram_texture_generation();
     if (gen == g_texture_flat_gen) return false;
     g_texture_flat_gen = gen;
@@ -478,11 +580,15 @@ bool GPU::MakeVRAMFlat_TextureCoherent(
                     VRAMDirtyGranularity);
         changed = true;
     }
+#if defined(NDS_CAPTURE_VIEW_REUSE)
+    if (changed) ++TextureViewVersion;
+#endif
     return changed;
 }
 
 bool GPU::MakeVRAMFlat_TexPalCoherent(
     NonStupidBitField<128*1024/VRAMDirtyGranularity>& dirty) noexcept {
+    if (FrozenTextureViews) return false;
     const uint64_t gen = nds_vram_texture_generation();
     if (gen == g_texpal_flat_gen) return false;
     g_texpal_flat_gen = gen;
@@ -499,6 +605,9 @@ bool GPU::MakeVRAMFlat_TexPalCoherent(
                     VRAMDirtyGranularity);
         changed = true;
     }
+#if defined(NDS_CAPTURE_VIEW_REUSE)
+    if (changed) ++TexPalViewVersion;
+#endif
     return changed;
 }
 
@@ -522,8 +631,14 @@ void Log(LogLevel level, const char* fmt, ...) {
          std::strstr(fmt, "OpenGL: Cannot") != nullptr))
         g_compute_shader_setup_failed = true;
 #endif
-    if (level == Debug && g_log_budget <= 0) return;
-    if (level == Debug) --g_log_budget;
+    if (level == Debug) {
+        int remaining = g_log_budget.load(std::memory_order_relaxed);
+        do {
+            if (remaining <= 0) return;
+        } while (!g_log_budget.compare_exchange_weak(
+            remaining, remaining - 1, std::memory_order_relaxed,
+            std::memory_order_relaxed));
+    }
     std::fprintf(stderr, "[gpu3d] ");
     va_list args;
     va_start(args, fmt);
@@ -605,6 +720,7 @@ void nds_gpu3d_use_soft_renderer(bool threaded) {
         g_compute_rendered_frame = false;
         g_compute_readback_pending = false;
         g_compute_frame_ready = false;
+        g_compute_display_deferred = false;
 #endif
     }
     renderer->SetThreaded(threaded, g_nds.GPU);
@@ -620,7 +736,11 @@ NdsGpu3dRendererPolicy nds_gpu3d_renderer_policy() {
         return NdsGpu3dRendererPolicy::Auto;
     if (std::strcmp(value, "soft") == 0)
         return NdsGpu3dRendererPolicy::Soft;
-    if (std::strcmp(value, "compute") == 0)
+    // Existing launchers persist "compute" for their generic OpenGL choice.
+    // Keep that public setting compatible with the selected accelerated build;
+    // diagnostics always report the actual compiled backend.
+    if (std::strcmp(value, "compute") == 0 ||
+        std::strcmp(value, nds_gpu3d_compiled_accelerated_backend()) == 0)
         return NdsGpu3dRendererPolicy::Compute;
     return NdsGpu3dRendererPolicy::Invalid;
 }
@@ -630,9 +750,17 @@ const char* nds_gpu3d_renderer_policy_name(
     switch (policy) {
         case NdsGpu3dRendererPolicy::Auto: return "auto";
         case NdsGpu3dRendererPolicy::Soft: return "soft";
-        case NdsGpu3dRendererPolicy::Compute: return "compute";
+        case NdsGpu3dRendererPolicy::Compute: return nds_gpu3d_compiled_accelerated_backend();
         default: return "invalid";
     }
+}
+
+bool nds_gpu3d_has_native_geometry() {
+#if defined(NDS_NATIVE_3D)
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool nds_gpu3d_renderer_prefers_compute() {
@@ -655,6 +783,14 @@ bool nds_gpu3d_compute_renderer_built() {
 #endif
 }
 
+const char* nds_gpu3d_compiled_accelerated_backend() {
+#if defined(NDS_USE_NATIVE_GL)
+    return "native-gl";
+#else
+    return "compute";
+#endif
+}
+
 bool nds_gpu3d_compute_runtime_failed() {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     return g_compute_runtime_failed;
@@ -665,7 +801,7 @@ bool nds_gpu3d_compute_runtime_failed() {
 
 uint32_t nds_gpu3d_compute_output_texture() {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
-    auto* renderer = dynamic_cast<melonDS::ComputeRenderer*>(
+    auto* renderer = dynamic_cast<NdsAcceleratedRenderer*>(
         &g_nds.GPU.GPU3D.GetCurrentRenderer());
     return renderer ? renderer->GetLowResTexture() : 0u;
 #else
@@ -678,7 +814,7 @@ bool nds_gpu3d_set_internal_scale(uint8_t scale) {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     // The scale is baked into every compute shader and sizes every
     // framebuffer, so it cannot change under a live renderer.
-    if (dynamic_cast<melonDS::ComputeRenderer*>(
+    if (dynamic_cast<NdsAcceleratedRenderer*>(
             &g_nds.GPU.GPU3D.GetCurrentRenderer()) != nullptr)
         return false;
 #endif
@@ -737,32 +873,9 @@ bool nds_gpu3d_rebuild_renderer() {
 #endif
 }
 
-bool nds_gpu3d_set_runtime_internal_scale(uint8_t scale) {
-    if (scale < 1u || scale > kMaxInternalScale) return false;
-#if defined(NDS_HAVE_COMPUTE_RENDERER)
-    auto* renderer = dynamic_cast<melonDS::ComputeRenderer*>(
-        &g_nds.GPU.GPU3D.GetCurrentRenderer());
-    if (!renderer) {
-        g_internal_scale = scale;
-        return true;
-    }
-    if (renderer->GetScaleFactor() == scale) {
-        g_internal_scale = scale;
-        return true;
-    }
-    return rebuild_compute_renderer(scale);
-#else
-    // Nothing to scale: this build has no accelerated renderer, so the only
-    // raster is the native soft one. Report success so a governor stage (or a
-    // governor-off startup pass) is not turned into a fatal error.
-    (void)scale;
-    return true;
-#endif
-}
-
 uint8_t nds_gpu3d_internal_scale() {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
-    auto* renderer = dynamic_cast<melonDS::ComputeRenderer*>(
+    auto* renderer = dynamic_cast<NdsAcceleratedRenderer*>(
         &g_nds.GPU.GPU3D.GetCurrentRenderer());
     // Report what is actually rendering, not what was requested, so a
     // presenter can never sample a hi-res surface that does not exist.
@@ -774,25 +887,14 @@ uint8_t nds_gpu3d_internal_scale() {
 #endif
 }
 
-void nds_gpu3d_set_display_readback_latency(bool enabled) {
-#if defined(NDS_HAVE_COMPUTE_RENDERER)
-    g_display_readback_latency = enabled;
-#else
-    (void)enabled;
-#endif
-}
-
-bool nds_gpu3d_display_readback_latency() {
-#if defined(NDS_HAVE_COMPUTE_RENDERER)
-    return g_display_readback_latency;
-#else
-    return false;
-#endif
+bool nds_gpu3d_display_visible() {
+    const auto& gpu=g_nds.GPU.GPU3D;
+    return gpu.RenderingEnabled&&!gpu.AbortFrame;
 }
 
 uint32_t nds_gpu3d_compute_output_texture_hires() {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
-    auto* renderer = dynamic_cast<melonDS::ComputeRenderer*>(
+    auto* renderer = dynamic_cast<NdsAcceleratedRenderer*>(
         &g_nds.GPU.GPU3D.GetCurrentRenderer());
     if (!renderer || renderer->GetScaleFactor() <= 1) return 0u;
     return renderer->GetHiResTexture();
@@ -929,19 +1031,42 @@ bool nds_gpu3d_read_hires_into(std::vector<uint8_t>* out, uint32_t* width,
 
 bool nds_gpu3d_use_compute_renderer() {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
+    std::fprintf(stderr,"[gpu3d] accelerated backend: %s\n", nds_gpu3d_compiled_accelerated_backend());
     g_compute_shader_setup_failed = false;
     g_compute_runtime_failed = false;
     clear_compute_gl_errors();
     const uint32_t render_width = g_nds.GPU.GPU3D.GetRenderWidth();
+    // Native GL rasterization accepts every even width, including fixed16:9
+    // (342). Only the compute renderer's coarse tile grid requires64 pixels.
+#if defined(NDS_USE_NATIVE_GL)
+    const bool aligned_width = (render_width & 1u) == 0u;
+#else
+    const bool aligned_width = (render_width % 64u) == 0u;
+#endif
     if (render_width < 256u || render_width > kComputeMaxWidth ||
-        (render_width % 64u) != 0u) {
+        !aligned_width) {
         std::fprintf(stderr,
                      "[gpu3d] compute render width %u is unsupported\n",
                      render_width);
         return false;
     }
-    auto renderer = melonDS::ComputeRenderer::New();
+    auto renderer = NdsAcceleratedRenderer::New();
     if (!renderer || compute_gl_stage_failed("initialization")) return false;
+#if defined(NDS_USE_NATIVE_GL)
+    const bool depth_barrier = renderer->SetTextureBarrier(
+        reinterpret_cast<melonDS::GLRenderer::TextureBarrierProc>(
+            nds_compute_host_gl_proc("glTextureBarrier")));
+    std::fprintf(stderr, "[gpu3d] depth equality: %s\n",
+                 depth_barrier ? "texture barrier" : "bounded image copy");
+#endif
+#if !defined(NDS_USE_NATIVE_GL)
+    if (compute_native_capture_first()) {
+        renderer->SetNativeCaptureCallbacks(compute_native_capture_required,
+                                            compute_native_capture_ready);
+        std::fprintf(stderr,
+            "[gpu3d] native capture before enhanced display: private qualification\n");
+    }
+#endif
     // Width is a shader constant and determines every framebuffer/PBO
     // allocation. Establish it before settings allocate or compile anything.
     renderer->SetRenderWidth(render_width);
@@ -975,7 +1100,8 @@ bool nds_gpu3d_use_compute_renderer() {
             return false;
         }
     }
-    std::fprintf(stderr, "[gpu3d] compute shaders ready          \n");
+    std::fprintf(stderr, "[gpu3d] %s shaders ready\n",
+                 nds_gpu3d_compiled_accelerated_backend());
     std::fprintf(stderr, "[gpu3d] compute readback overlap: %s\n",
                  compute_readback_overlap() ? "on" : "off");
     g_nds.GPU.GPU3D.SetCurrentRenderer(std::move(renderer));
@@ -985,8 +1111,26 @@ bool nds_gpu3d_use_compute_renderer() {
     g_compute_rendered_frame = false;
     g_compute_readback_pending = false;
     g_compute_frame_ready = false;
+    g_compute_display_deferred = false;
     return true;
 #else
+    return false;
+#endif
+}
+
+void nds_gpu3d_headroom_counters(NdsHeadroomGpuCounters& out) {
+    out={};out.readback_bytes=g_headroom_readback_bytes;
+#if defined(NDS_NATIVE_3D)
+    const auto& c=g_native_3d.Counters();out.commands=c.commands;out.swaps=c.swaps;
+#endif
+}
+bool nds_gpu3d_capture_copy_counts(uint64_t* texture, uint64_t* palette) {
+#if defined(NDS_USE_NATIVE_GL)
+    *texture = g_capture_reference.TextureBytesCopied();
+    *palette = g_capture_reference.PaletteBytesCopied();
+    return g_capture_reference.HasFrame();
+#else
+    *texture = *palette = 0;
     return false;
 #endif
 }
@@ -1052,7 +1196,14 @@ bool nds_gpu3d_render_polygon(uint32_t index,
     out->max_y = -0x7FFFFFFF;
     out->min_z = 0xFFFFFFFFu;
     out->max_z = 0u;
+    out->min_s = out->min_t = 0x7FFFFFFF;
+    out->max_s = out->max_t = -0x7FFFFFFF;
     for (uint32_t vertex = 0; vertex < polygon->NumVertices; ++vertex) {
+        const melonDS::Vertex& v = *polygon->Vertices[vertex];
+        out->min_s = std::min<int32_t>(out->min_s, v.TexCoords[0]);
+        out->max_s = std::max<int32_t>(out->max_s, v.TexCoords[0]);
+        out->min_t = std::min<int32_t>(out->min_t, v.TexCoords[1]);
+        out->max_t = std::max<int32_t>(out->max_t, v.TexCoords[1]);
         out->min_x = std::min(out->min_x,
                               polygon->Vertices[vertex]->FinalPosition[0]);
         out->max_x = std::max(out->max_x,
@@ -1113,12 +1264,26 @@ bool gpu3d_savestate_export(NdsGpu3dSaveState* out, std::string* error) {
     }
     const uint8_t* begin = static_cast<const uint8_t*>(state.Buffer());
     out->device.assign(begin, begin + state.Length());
+#if defined(NDS_NATIVE_3D)
+    out->native_geometry = g_native_3d.Save();
+#else
+    out->native_geometry.clear();
+#endif
     out->arm9_timestamp = g_nds.ARM9Timestamp;
     return true;
 }
 
 bool gpu3d_savestate_validate(const NdsGpu3dSaveState& in,
                               std::string* error) {
+#if defined(NDS_NATIVE_3D)
+    nds_native_3d::Service native;
+    if (!native.Load(in.native_geometry, error)) return false;
+#else
+    if (!in.native_geometry.empty()) {
+        if (error) *error = "native geometry state requires its matching build";
+        return false;
+    }
+#endif
     if (in.device.size() < 32u || in.device.size() > 32u * 1024u * 1024u) {
         if (error) *error = "savestate GPU3D payload size is invalid";
         return false;
@@ -1167,6 +1332,18 @@ bool gpu3d_savestate_import(const NdsGpu3dSaveState& in,
                             std::string* error) {
     if (!gpu3d_savestate_validate(in, error)) return false;
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
+    nds_survivor_host_invalidate();
+#endif
+#if defined(NDS_MKDS_MODEL_HLE)
+    mkds_model::clear_cache();
+#endif
+#if defined(NDS_USE_NATIVE_GL)
+    g_capture_reference.Reset();
+#endif
+#if defined(NDS_GX_COMMAND_CACHE)
+    g_command_cache.clear(); // restored RAM can reuse old generation numbers
+#endif
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
     if (g_compute_readback_pending) compute_finish_readback();
     if (g_nds.GPU.GPU3D.IsRendererAccelerated()) glFinish();
 #endif
@@ -1179,6 +1356,9 @@ bool gpu3d_savestate_import(const NdsGpu3dSaveState& in,
         return false;
     }
     g_nds.ARM9Timestamp = in.arm9_timestamp;
+#if defined(NDS_NATIVE_3D)
+    if (!g_native_3d.Load(in.native_geometry, error)) return false;
+#endif
 
     // Flat VRAM, texture cache entries, framebuffers and every GL object are
     // host products. Invalidate them and rebuild the current raster from the
@@ -1193,18 +1373,23 @@ bool gpu3d_savestate_import(const NdsGpu3dSaveState& in,
     gpu.GetCurrentRenderer().Reset(g_nds.GPU);
     gpu.RenderFrameIdentical = false;
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
-    g_display_readback_latency = false;
     g_compute_rendered_frame = false;
     g_compute_readback_pending = false;
     g_compute_frame_ready = false;
+    g_compute_display_deferred = false;
     std::memset(g_compute_frame, 0, sizeof g_compute_frame);
     std::memset(g_compute_attr_frame, 0, sizeof g_compute_attr_frame);
 #endif
     if (!gpu.AbortFrame) {
         gpu.GetCurrentRenderer().RenderFrame(g_nds.GPU);
+#if defined(NDS_USE_NATIVE_GL)
+        latch_capture_reference();
+#endif
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
         if (gpu.IsRendererAccelerated()) {
-            g_compute_rendered_frame = true;
+            // A native-first job may already own the pack/fence. Never submit
+            // it again after completing that readback during restore.
+            if (!g_compute_readback_pending) g_compute_rendered_frame = true;
             compute_submit_readback();
             compute_finish_readback();
             if (g_compute_runtime_failed) {
@@ -1219,8 +1404,28 @@ bool gpu3d_savestate_import(const NdsGpu3dSaveState& in,
 }
 
 void nds_gpu3d_reset() {
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    nds_survivor_host_invalidate();
+#endif
+#if defined(NDS_MKDS_MODEL_HLE)
+    mkds_model::clear_cache();
+#endif
+#if defined(NDS_NATIVE_3D)
+    g_native_3d.Reset();
+    g_native_3d.SetPresentation(g_nds.GPU.GPU3D.GetRenderWidth(), g_nds.GPU.GPU3D.GetGuestWideProjection());
+#endif
+#if defined(NDS_USE_NATIVE_GL)
+    g_capture_reference.Reset();
+#endif
+#if defined(NDS_GX_COMMAND_CACHE)
+    g_command_cache.clear();
+#endif
     g_nds.ARM9Timestamp = 0;
+    g_nds.ARM9ClockShift = NDS_ARM9_CLOCK_SHIFT;
     g_nds.GPU.GPU3D.Reset();
+#if defined(NDS_GX_COMMAND_CACHE)
+    g_nds.GPU.GPU3D.NativeProjectionCache.enabled = true;
+#endif
     // Match the retail/melonDS POWCNT1 reset value 0x820F.
     g_nds.GPU.GPU3D.SetEnabled(true, true);
     std::memset(g_nds.GPU.VRAMFlat_Texture, 0, sizeof g_nds.GPU.VRAMFlat_Texture);
@@ -1236,6 +1441,7 @@ void nds_gpu3d_reset() {
     g_compute_rendered_frame = false;
     g_compute_readback_pending = false;
     g_compute_frame_ready = false;
+    g_compute_display_deferred = false;
 #endif
     nds_gxfifo_set_stall(false);
 }
@@ -1245,7 +1451,32 @@ bool nds_gpu3d_reg_addr(uint32_t addr) {
            (addr >= 0x04000320u && addr < 0x040006A4u);
 }
 
+#if defined(NDS_NATIVE_3D)
+void nds_gpu3d_native_operation(uint8_t command, std::span<const uint32_t> parameters) {
+    if (g_nds.GPU.GPU3D.GeometryEnabled) g_native_3d.Operation(command, parameters);
+}
+void nds_gpu3d_native_mesh(const nds_native_3d::Mesh& mesh) {
+    if (g_nds.GPU.GPU3D.GeometryEnabled) g_native_3d.DrawMesh(mesh);
+}
+#endif
+
 uint32_t nds_gpu3d_read(uint32_t addr, uint32_t width) {
+#if defined(NDS_NATIVE_3D)
+    if (addr >= 0x04000060u && addr < 0x04000064u) {
+        const uint32_t value = (g_nds.GPU.GPU3D.Read32(0x04000060u) |
+            g_native_3d.Read(0x04000060u)) >> ((addr & 3u) * 8);
+        native_3d_irq();
+        return width == 1 ? value & 255 : width == 2 ? value & 65535 : value;
+    }
+    if (addr >= 0x04000600u && addr < 0x040006A4u && addr != 0x04000610u) {
+        NdsEmuScope region(NDS_EMU_GEOM);
+        const uint32_t aligned = addr & ~3u;
+        uint32_t value = g_native_3d.Read(aligned);
+        native_3d_irq();
+        value >>= (addr & 3u) * 8;
+        return width == 1 ? value & 255 : width == 2 ? value & 65535 : value;
+    }
+#endif
     // melonDS ARM9Timestamp is live during ARM9.Execute, and GXSTAT reads
     // sync the engine to it (GPU3D::Read32 case 0x600 calls Run()). These
     // register accesses only ever come from the ARM9's own slice, where
@@ -1262,6 +1493,30 @@ uint32_t nds_gpu3d_read(uint32_t addr, uint32_t width) {
 }
 
 void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width) {
+    if (addr == 0x04000440u && width == 4u && value == 0u)
+        nds_title_patches_projection_begin();
+#if defined(NDS_NATIVE_3D)
+    if (addr >= 0x04000060u && addr < 0x04000064u)
+        g_native_3d.AcknowledgeDisplay(value << ((addr & 3u) * 8));
+    if (addr >= 0x04000400u && addr < 0x04000600u) {
+        if (g_nds.GPU.GPU3D.GeometryEnabled && width == 4u) {
+            if (addr < 0x04000440u) g_native_3d.Packed(value);
+            else g_native_3d.Direct(static_cast<uint8_t>((addr - 0x04000400u) / 4), value);
+            if (addr >= 0x04000540u) {
+                NdsEmuScope region(NDS_EMU_GEOM);
+                g_native_3d.Flush(); native_3d_irq();
+            }
+        }
+        return;
+    }
+    if ((addr & ~3u) == 0x04000600u) {
+        const unsigned shift = (addr & 3u) * 8;
+        const uint32_t mask = width == 4 ? ~0u : width == 2 ? 65535u : 255u;
+        g_native_3d.AcknowledgeStatus(value << shift, mask << shift);
+        g_native_3d.Flush(); native_3d_irq();
+        return;
+    }
+#endif
     // Keep the engine's view of ARM9 time live for mid-slice writes too
     // (GXFIFO stall/IRQ/DMA decisions inside the vendored write paths).
     g_nds.ARM9Timestamp = g_runtime_cycles;
@@ -1283,12 +1538,88 @@ void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width) {
     e.pipe_after = g3.CmdPIPE.Level();
 }
 
+uint32_t nds_gpu3d_command_batch(uint32_t source, uint32_t words,
+                               uint32_t offset, uint32_t count, bool stop_on_stall) {
+#if defined(NDS_NATIVE_3D)
+    if (g_nds.GPU.GPU3D.GeometryEnabled) {
+        const uint8_t* data = g_busf_main.data + (source & g_busf_main.mask) + offset * 4u;
+        // DMA ingress consumes one complete host job, with no FIFO request
+        // quotas, command-cycle debt or repeated geometry-engine runs.
+        g_native_3d.Job(std::span<const uint32_t>(reinterpret_cast<const uint32_t*>(data), count));
+        NdsEmuScope region(NDS_EMU_GEOM);
+        g_native_3d.Flush(); native_3d_irq();
+    }
+    return count;
+#elif defined(NDS_GX_COMMAND_CACHE)
+    using namespace melonDS::CommandBatch;
+    if (!count) return 0;
+    auto& gpu = g_nds.GPU.GPU3D;
+    g_nds.ARM9Timestamp = g_runtime_cycles;
+    if (!gpu.GeometryEnabled) return count;
+    const uint32_t base = source & g_busf_main.mask;
+    State live{gpu.CurCommand, gpu.NumCommands, gpu.ParamCount, gpu.TotalParams};
+    const Word* cached = g_command_cache.get(base, words, offset, count,
+        g_busf_main.data, g_busf_main.gen, live, gpu.CommandParamCounts());
+    uint32_t consumed = 0;
+    do {
+        const uint32_t value = load(g_busf_main.data + base + (offset + consumed) * 4u);
+        const Word decoded = cached ? cached[consumed] : decode(live, value, gpu.CommandParamCounts());
+        gpu.WriteDecodedGXFIFO(value, decoded.commands.data(), decoded.count);
+        live = decoded.after;
+        ++consumed;
+        if (stop_on_stall && nds_gxfifo_stalled()) break;
+    } while (consumed < count);
+    gpu.CurCommand = live.command; gpu.NumCommands = live.count;
+    gpu.ParamCount = live.param; gpu.TotalParams = live.total;
+    return consumed;
+#else
+    (void)source; (void)words; (void)offset; (void)count; (void)stop_on_stall;
+    return 0;
+#endif
+}
+
+const char* nds_gpu3d_command_batch_json() {
+#if defined(NDS_NATIVE_3D)
+    static char text[512];
+    const auto& c = g_native_3d.Counters();
+    std::snprintf(text, sizeof(text),
+        "{\"service\":\"native-frame\",\"words\":%llu,\"commands\":%llu,\"jobs\":%llu,\"vertices\":%llu,\"polygons\":%llu,\"reads\":%llu,\"swaps\":%llu,\"overflows\":%llu,\"cache_hits\":%llu,\"cache_builds\":%llu,\"reused_words\":%llu,\"native_packets\":%llu}",
+        (unsigned long long)c.input_words, (unsigned long long)c.commands,
+        (unsigned long long)c.jobs, (unsigned long long)c.vertices,
+        (unsigned long long)c.polygons, (unsigned long long)c.read_barriers,
+        (unsigned long long)c.swaps, (unsigned long long)c.overflows,
+        (unsigned long long)c.cache_hits, (unsigned long long)c.cache_builds,
+        (unsigned long long)c.reused_words, (unsigned long long)c.native_packets);
+    return text;
+#elif defined(NDS_GX_COMMAND_CACHE)
+    static char text[384];
+    const auto c = g_command_cache.statistics;
+    const auto p = g_nds.GPU.GPU3D.NativeProjectionCache.statistics;
+    std::snprintf(text, sizeof(text),
+        "{\"hits\":%llu,\"builds\":%llu,\"invalidations\":%llu,\"decoded_words\":%llu,\"reused_words\":%llu,\"projection_hits\":%llu,\"projection_misses\":%llu}",
+        (unsigned long long)c.hits, (unsigned long long)c.builds,
+        (unsigned long long)c.invalidations, (unsigned long long)c.decoded_words,
+        (unsigned long long)c.reused_words,
+        (unsigned long long)p.hits, (unsigned long long)p.misses);
+    return text;
+#else
+    return "{}";
+#endif
+}
+
 void nds_gpu3d_set_power(uint16_t powcnt1) {
+    if (nds_cpu_render_on_worker()) {
+        nds_cpu_render_main([=] { nds_gpu3d_set_power(powcnt1); }); return;
+    }
     g_nds.GPU.GPU3D.SetEnabled((powcnt1 & (1u << 3)) != 0,
                                (powcnt1 & (1u << 2)) != 0);
 }
 
 void nds_gpu3d_run(unsigned long long arm9_cycles) {
+#if defined(NDS_NATIVE_3D)
+    // Geometry runs at actual observation/job boundaries, never in lockstep.
+    (void)arm9_cycles;
+#else
     g_nds.ARM9Timestamp = arm9_cycles;
     auto& g3 = g_nds.GPU.GPU3D;
     const uint32_t stat_before = g3.GXStat;
@@ -1322,21 +1653,38 @@ void nds_gpu3d_run(unsigned long long arm9_cycles) {
         g_gx_run_trace_count, arm9_cycles,
         stat_before, g3.GXStat, cc_before, g3.CycleCount,
     };
+#endif
 }
 
 int32_t nds_gpu3d_cycles_to_run() {
+#if defined(NDS_NATIVE_3D)
+    return 0;
+#else
     return g_nds.GPU.GPU3D.CyclesToRunFor();
+#endif
 }
 
 void nds_gpu3d_check_fifo_dma() {
+#if defined(NDS_NATIVE_3D)
+    nds_dma_trigger(0, 7u);
+#else
     g_nds.GPU.GPU3D.CheckFIFODMA();
+#endif
 }
 
 void nds_gpu3d_check_fifo_irq() {
+#if defined(NDS_NATIVE_3D)
+    g_native_3d.Flush();
+    native_3d_irq();
+#else
     g_nds.GPU.GPU3D.CheckFIFOIRQ();
+#endif
 }
 
 void nds_gpu3d_vcount144() {
+    if (nds_cpu_render_on_worker()) {
+        nds_cpu_render_main([] { nds_gpu3d_vcount144(); }); return;
+    }
     // 3D frame boundary reached from the display tick. EXACT: three calls a
     // frame, each potentially a full renderer barrier, so sampling them at
     // 1-in-N would be a lottery ticket on a ~1 ms cost.
@@ -1352,49 +1700,95 @@ void nds_gpu3d_vcount144() {
 }
 
 void nds_gpu3d_vblank() {
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    // Pair the just-completed CPU rows with the image they observed, before
+    // geometry swap and VCount215 can render the next 3D image over it.
+    nds_survivor_host_capture();
+#endif
+#if defined(NDS_NATIVE_3D)
+    NdsEmuScope region(NDS_EMU_GEOM);
+    if (g_native_3d.VBlank()) native_3d_latch();
+    native_3d_irq();
+#else
     g_nds.GPU.GPU3D.VBlank();
+#endif
 }
 
 void nds_gpu3d_vcount215() {
+    if (nds_cpu_render_on_worker()) {
+        nds_cpu_render_main([] { nds_gpu3d_vcount215(); }); return;
+    }
+    NdsHeadroomScope headroom_scope(NDS_HEADROOM_3D_KICK);
     // See nds_gpu3d_vcount144. The compute submit/sync/map buckets in
     // NdsGpu3dProfile are a breakdown of this region, not an addend to it.
     NdsEmuScope emu_region(NDS_EMU_GPU3D_FRAME);
-#if defined(NDS_HAVE_COMPUTE_RENDERER)
-    if (g_nds.GPU.GPU3D.IsRendererAccelerated() &&
-        g_display_readback_latency && g_compute_readback_pending)
-        compute_finish_readback();
-#endif
     if (!profiling()) {
+#if defined(NDS_NATIVE_3D)
+        if (!g_nds.GPU.GPU3D.AbortFrame)
+            g_nds.GPU.GPU3D.GetCurrentRenderer().RenderFrame(g_nds.GPU);
+#else
         g_nds.GPU.GPU3D.VCount215(g_nds.GPU);
+#endif
+#if defined(NDS_USE_NATIVE_GL)
+        latch_capture_reference();
+#endif
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
         if (g_nds.GPU.GPU3D.IsRendererAccelerated()) {
-            g_compute_rendered_frame = true;
+            if (!g_compute_readback_pending)
+                g_compute_rendered_frame = true;
             hires_submit();
         }
-        if (g_compute_rendered_frame &&
-            (compute_readback_overlap() || g_display_readback_latency) &&
-            (nds_gpu2d_requires_3d_readback() ||
-             g_display_readback_latency))
-            compute_submit_readback();
+        compute_publish_display_frame();
 #endif
         return;
     }
     const auto start = ProfileClock::now();
+#if defined(NDS_NATIVE_3D)
+    if (!g_nds.GPU.GPU3D.AbortFrame)
+        g_nds.GPU.GPU3D.GetCurrentRenderer().RenderFrame(g_nds.GPU);
+#else
     g_nds.GPU.GPU3D.VCount215(g_nds.GPU);
+#endif
+#if defined(NDS_USE_NATIVE_GL)
+    latch_capture_reference();
+#endif
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     if (g_nds.GPU.GPU3D.IsRendererAccelerated()) {
-        g_compute_rendered_frame = true;
+        if (!g_compute_readback_pending)
+            g_compute_rendered_frame = true;
         hires_submit();
     }
 #endif
     profile_add(g_gpu3d_profile.vcount215_ns, start);
     ++g_gpu3d_profile.vcount215_calls;
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
-    if (g_compute_rendered_frame &&
-        (compute_readback_overlap() || g_display_readback_latency) &&
-        (nds_gpu2d_requires_3d_readback() || g_display_readback_latency))
-        compute_submit_readback();
+    compute_publish_display_frame();
 #endif
+}
+
+void nds_gpu3d_sync_display_frame() {
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    if (!g_compute_display_deferred && !g_compute_readback_pending &&
+        !g_compute_rendered_frame) return;
+    if (nds_cpu_render_on_worker()) {
+        nds_cpu_render_main([] { nds_gpu3d_sync_display_frame(); }); return;
+    }
+    if (!g_nds.GPU.GPU3D.IsRendererAccelerated()) return;
+    if (g_compute_display_deferred) g_compute_rendered_frame = true;
+    compute_submit_readback();
+    compute_finish_readback();
+#endif
+}
+
+const uint32_t* nds_gpu3d_capture_line(int line) {
+#if defined(NDS_USE_NATIVE_GL)
+    // Keep using the latched reference across a host-only fallback or HD
+    // renderer rebuild. The new backend may not have drawn a frame yet.
+    if (g_capture_reference.HasFrame())
+        return g_capture_reference.GetLine(line,
+            g_nds.GPU.GPU3D.GetRenderXPos(), g_nds.GPU.GPU3D.AbortFrame);
+#endif
+    return nds_gpu3d_line(line);
 }
 
 const uint32_t* nds_gpu3d_line(int line) {
@@ -1437,11 +1831,14 @@ const uint32_t* nds_gpu3d_line(int line) {
 }
 
 bool nds_gpu3d_set_output_width(uint16_t width) {
-    if (width < 256u || width > 448u || (width & 1u)) return false;
+    if (width < 256u || width > kNdsMaxAdaptiveWidth || (width & 1u)) return false;
     if (g_nds.GPU.GPU3D.IsRendererAccelerated() &&
         width != g_nds.GPU.GPU3D.GetRenderWidth())
         return false;
     g_nds.GPU.GPU3D.SetRenderWidth(width);
+#if defined(NDS_NATIVE_3D)
+    g_native_3d.SetPresentation(width, g_nds.GPU.GPU3D.GetGuestWideProjection());
+#endif
     return true;
 }
 
@@ -1572,6 +1969,9 @@ bool nds_gpu3d_last_render_rolled() {
 
 void nds_gpu3d_set_guest_wide_projection(bool enabled) {
     g_nds.GPU.GPU3D.SetGuestWideProjection(enabled);
+#if defined(NDS_NATIVE_3D)
+    g_native_3d.SetPresentation(g_nds.GPU.GPU3D.GetRenderWidth(), enabled);
+#endif
 }
 
 bool nds_gpu3d_guest_wide_projection() {
@@ -1653,6 +2053,16 @@ uint16_t nds_gpu3d_render_xpos() {
 }
 
 void nds_gpu3d_start_frame() {
+    // A no-op frame-start must not rendezvous before any CPU work can overlap
+    // Swap. Only the actual renderer/readback operations require the GL owner.
+    if (nds_cpu_render_on_worker() &&
+        (g_nds.GPU.GPU3D.AbortFrame
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+         || g_compute_readback_pending || g_compute_rendered_frame
+#endif
+        )) {
+        nds_cpu_render_main([] { nds_gpu3d_start_frame(); }); return;
+    }
     // See nds_gpu3d_vcount144. This is where the compute renderer pays its
     // readback stall (compute_finish_readback), the single largest per-call
     // cost anywhere in the emu phase.
@@ -1667,20 +2077,19 @@ void nds_gpu3d_start_frame() {
         // Forced overlap queues at VCount215 and pays only any unfinished
         // portion of the copy at the next frame boundary.
         const bool same_frame = nds_gpu2d_requires_3d_readback();
-        // With the display-readback latency off (stage 0 / governor off) the
-        // pending drain is unconditional, exactly as before the governor
-        // existed: holding a pending readback across a direct-present frame is
-        // only correct when the latency mode is what deferred it.
-        const bool drain_pending = same_frame || !g_display_readback_latency;
-        if (g_compute_readback_pending && drain_pending)
+        if (g_compute_readback_pending)
             compute_finish_readback();
         if (g_compute_rendered_frame) {
-            if (same_frame || g_display_readback_latency)
+            if (same_frame)
                 compute_submit_readback();
-            else
+            else {
+                // Keep the current GPU surface recoverable if later visible
+                // scanlines acquire an unsupported direct-display consumer.
+                g_compute_display_deferred = true;
                 g_compute_rendered_frame = false;
+            }
         }
-        if (g_compute_readback_pending && drain_pending)
+        if (g_compute_readback_pending)
             compute_finish_readback();
     }
 #endif

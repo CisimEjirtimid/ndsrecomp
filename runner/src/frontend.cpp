@@ -1,5 +1,15 @@
 #include "frontend.h"
+#include "shared_input_event.h"
+#include <recomp_audio_native_queue.hpp>
 #include "host_profile.h"
+#include "frontend_window_size.h"
+#include "arm9_native.h"
+#if defined(NDS_PLATFORM_EXTENSION)
+#include "platform_extension.h"
+#endif
+#include "cpu_render_handoff.h"
+#include "execution_model.h"
+#include "standard_review.h"
 
 #include <algorithm>
 #include <array>
@@ -14,12 +24,17 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "book_layout.h"
 #include "debug_server.h"
 #include "diagnostics.h"
+#include "headroom.h"
+#include "path_audit.h"
 #include "gpu2d.h"
 #include "gpu3d.h"
 #include "melonds_compute/TextureUpscale.h"
@@ -35,13 +50,56 @@
 #include "title_plugin.h"
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
 #include "melonds_compute/ComputeHost.h"
+#include "melonds_compute/CpuSurvivorHost.h"
+#include "gpu3d_survivors.h"
 #endif
+#include <retro_presentation/png.h>
+
+bool nds_capture_write_png(const std::string& path, const uint32_t* pixels,
+                           int width, int height) {
+    return rp_png_write_argb(path.c_str(), pixels, width, height, width) == 0;
+}
 
 namespace {
 // Written per presented frame by the frontend loop, read from the same
 // thread by the `frontend_stats` debug command at the debug_pump() safe
 // point. Stays all-zero (active=0) when no frontend is running.
 NdsFrontendLiveStats g_live_stats{};
+// Accessed only by the SDL/frontend owner, including debug_pump callbacks.
+bool g_frontend_paused = false;
+NdsFrontendPacingStats g_pacing_stats{};
+uint64_t g_pacing_previous_counter = 0;
+
+void record_frontend_pacing(uint64_t counter, uint64_t emu_ticks,
+                            uint64_t present_ticks, uint64_t frequency,
+                            uint64_t overlapped_work_ticks = 0) {
+    if (!g_pacing_stats.armed) return;
+    g_pacing_stats.frequency = frequency;
+    g_pacing_stats.max_emu_ticks =
+        std::max(g_pacing_stats.max_emu_ticks, emu_ticks);
+    g_pacing_stats.max_present_ticks =
+        std::max(g_pacing_stats.max_present_ticks, present_ticks);
+    const auto work_ticks=overlapped_work_ticks ? overlapped_work_ticks : emu_ticks+present_ticks;
+    if (work_ticks > frequency / 60u)
+        ++g_pacing_stats.work_over_budget;
+    const uint64_t work_us = work_ticks * 1000000u / frequency;
+    ++g_pacing_stats.work_histogram[std::min<uint64_t>(256u, work_us / 250u)];
+    ++g_pacing_stats.work_samples;
+    if (work_us <= 13300u) ++g_pacing_stats.work_at_most_13300us;
+    if (g_pacing_previous_counter != 0 && counter >= g_pacing_previous_counter) {
+        const uint64_t delta = counter - g_pacing_previous_counter;
+        g_pacing_stats.max_interval_ticks =
+            std::max(g_pacing_stats.max_interval_ticks, delta);
+        const uint64_t microseconds = delta * 1000000u / frequency;
+        ++g_pacing_stats.interval_histogram[std::min<uint64_t>(256u, microseconds / 250u)];
+        constexpr uint64_t bounds[] = {17000, 20000, 25000, 33334, 50000};
+        unsigned bucket = 0;
+        while (bucket < 5 && microseconds > bounds[bucket]) ++bucket;
+        ++g_pacing_stats.interval_buckets[bucket];
+        ++g_pacing_stats.samples;
+    }
+    g_pacing_previous_counter = counter;
+}
 NdsFrontendBlackBandCapture g_black_band{};
 NdsFrontendInputDebugState g_input_debug{};
 
@@ -79,10 +137,13 @@ uint64_t digest_words(const uint32_t* words, size_t count, uint64_t seed) {
 
 void record_frame_digest(uint64_t frame, const uint32_t* top, uint32_t top_w,
                          const uint32_t* bottom, uint32_t bottom_w,
-                         bool direct_present) {
+                         bool direct_present,
+                         const NdsGpu2dHdFrame* owned_hd = nullptr,
+                         bool owned = false) {
     if (!frame_digest_enabled()) return;
     NdsGpu2dHdFrame hd{};
-    const bool have_hd = nds_gpu2d_hd_frame_peek(&hd);
+    const bool have_hd = owned ? (owned_hd ? (hd=*owned_hd,true) : false)
+                               : nds_gpu2d_hd_frame_peek(&hd);
     NdsFrontendFrameDigest entry{};
     entry.frame = frame;
     entry.top_width = top_w;
@@ -123,7 +184,8 @@ void record_frame_digest(uint64_t frame, const uint32_t* top, uint32_t top_w,
     g_frame_digest_count.store(index + 1, std::memory_order_release);
 }
 
-void observe_top_black_bands(const uint32_t* pixels, uint64_t frame) {
+void observe_top_black_bands(const uint32_t* pixels, uint64_t frame,
+                             uint64_t system_timestamp = UINT64_MAX) {
     if (!g_black_band.enabled || !pixels) return;
     ++g_black_band.scanned_frames;
 
@@ -156,7 +218,8 @@ void observe_top_black_bands(const uint32_t* pixels, uint64_t frame) {
     if (longest_rows <= g_black_band.worst_row_count) return;
     g_black_band.has_capture = 1;
     g_black_band.worst_frame = frame;
-    g_black_band.worst_system_timestamp = scheduler_system_timestamp();
+    g_black_band.worst_system_timestamp = system_timestamp == UINT64_MAX
+        ? scheduler_system_timestamp() : system_timestamp;
     g_black_band.worst_start_row = longest_start;
     g_black_band.worst_row_count = longest_rows;
     std::memcpy(g_black_band.top_pixels, pixels,
@@ -173,6 +236,11 @@ void observe_top_black_bands(const uint32_t* pixels, uint64_t frame) {
 #include <SDL.h>
 #endif
 #include "recomp_runtime_ui.h"
+
+#include "frontend_latency.h"
+#include "frontend_window_pair.h"
+#include "presentation_geometry.h"
+#include <retro_presentation/pacing.h>
 
 namespace {
 
@@ -672,7 +740,8 @@ MphPrimeBindingSet make_mph_prime_bindings(
 }
 constexpr int kWindowScale = 2;
 constexpr uint64_t kSystemCyclesPerFrame = 2130ull * 263ull;
-constexpr int kAudioFrequency = 33513982 / 1024;
+constexpr uint32_t kSystemClockHz = 33513982u;
+constexpr int kAudioFrequency = kSystemClockHz / 1024;
 constexpr uint32_t kAudioQueueFrames = 2048;
 // Playback starts only once kAudioStartFrames (~1.5 s) are queued. The cold
 // boot's frames ~5-131 emulate below real time with a measured cumulative
@@ -686,13 +755,13 @@ constexpr uint32_t kAudioStartFrames = 57344;
 constexpr uint32_t kAudioFrameBytes = 2u * sizeof(int16_t);
 constexpr uint32_t kAudioCapacityFrames = 65536;
 
-struct AudioQueue {
+struct AudioQueue
 #if !defined(NDS_HAVE_SDL3)
-    std::array<int16_t, kAudioCapacityFrames * 2> samples{};
-    uint32_t read = 0;
-    uint32_t write = 0;
-    uint32_t count = 0;
+    : recomp_audio_native::StereoRing<kAudioCapacityFrames>
 #endif
+{
+    // Host output only. Consumption, guest mixing and pacing remain active.
+    bool output_muted = false;
     std::atomic<uint64_t> underruns{0};
     std::atomic<bool> started{false};
 };
@@ -714,11 +783,14 @@ struct NdsAudioDevice {
 void SDLCALL audio_stream_underrun_callback(void* userdata,
                                             SDL_AudioStream* /*stream*/,
                                             int additional_amount,
-                                            int /*total_amount*/) {
+                                            int total_amount) {
     if (additional_amount <= 0) return;
     auto* queue = static_cast<AudioQueue*>(userdata);
     if (queue && queue->started.load(std::memory_order_relaxed))
+    {
         queue->underruns.fetch_add(1, std::memory_order_relaxed);
+        nds_frontend_latency::shortage(additional_amount, total_amount);
+    }
 }
 #else
 using NdsAudioDevice = SDL_AudioDeviceID;
@@ -737,18 +809,14 @@ void SDLCALL audio_callback(void* userdata, Uint8* stream, int len) {
     std::memset(stream, 0, static_cast<size_t>(len));
     if (!queue || len <= 0) return;
     const uint32_t requested = static_cast<uint32_t>(len) / kAudioFrameBytes;
-    const uint32_t take = std::min(requested, queue->count);
-    auto* output = reinterpret_cast<int16_t*>(stream);
-    const uint32_t first = std::min(take, kAudioCapacityFrames - queue->read);
-    std::memcpy(output, queue->samples.data() + queue->read * 2u,
-                first * kAudioFrameBytes);
-    if (first < take)
-        std::memcpy(output + first * 2u, queue->samples.data(),
-                    (take - first) * kAudioFrameBytes);
-    queue->read = (queue->read + take) % kAudioCapacityFrames;
-    queue->count -= take;
-    if (take < requested && queue->started.load(std::memory_order_relaxed))
+    const uint32_t take = queue->pull(reinterpret_cast<int16_t*>(stream), requested);
+    if (queue->output_muted)
+        std::memset(stream, 0, static_cast<size_t>(len));
+    if (take < requested && queue->started.load(std::memory_order_relaxed)) {
         queue->underruns.fetch_add(1, std::memory_order_relaxed);
+        nds_frontend_latency::shortage(
+            static_cast<int>((requested - take) * kAudioFrameBytes), len);
+    }
 }
 #endif
 
@@ -762,6 +830,12 @@ bool sdl_push_event(SDL_Event& event) {
 
 bool sdl_init_frontend() {
 #if defined(NDS_HAVE_SDL3)
+#if defined(_WIN32) && defined(NDS_HAVE_COMPUTE_RENDERER)
+    // D3D9Ex target textures can be shared with the current GL context. SDL
+    // reads this hint while initializing video, before creating a renderer.
+    if(nds_survivor_host_requested())
+        SDL_SetHint(SDL_HINT_WINDOWS_USE_D3D9EX,"1");
+#endif
     return SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS |
                     SDL_INIT_GAMECONTROLLER);
 #else
@@ -882,44 +956,6 @@ SDL_JoystickID sdl_controller_id(SDL_GameController* controller) {
 #endif
 }
 
-uint16_t key_bit(SDL_Scancode key) {
-    // KEYINPUT/EXTKEYIN are active-low. This layout follows the common DS
-    // emulator convention: Z/X = A/B, A/S = Y/X, Q/W = L/R.
-    switch (key) {
-        case SDL_SCANCODE_Z:         return 1u << 0;  // A
-        case SDL_SCANCODE_X:         return 1u << 1;  // B
-        case SDL_SCANCODE_BACKSPACE: return 1u << 2;  // Select
-        case SDL_SCANCODE_RETURN:    return 1u << 3;  // Start
-        case SDL_SCANCODE_RIGHT:     return 1u << 4;
-        case SDL_SCANCODE_LEFT:      return 1u << 5;
-        case SDL_SCANCODE_UP:        return 1u << 6;
-        case SDL_SCANCODE_DOWN:      return 1u << 7;
-        case SDL_SCANCODE_W:         return 1u << 8;  // R
-        case SDL_SCANCODE_Q:         return 1u << 9;  // L
-        case SDL_SCANCODE_S:         return 1u << 10; // X
-        case SDL_SCANCODE_A:         return 1u << 11; // Y
-        default:                     return 0;
-    }
-}
-
-uint16_t controller_bit(SDL_GameControllerButton button) {
-    switch (button) {
-        case SDL_CONTROLLER_BUTTON_A:             return 1u << 0;
-        case SDL_CONTROLLER_BUTTON_B:             return 1u << 1;
-        case SDL_CONTROLLER_BUTTON_BACK:          return 1u << 2;
-        case SDL_CONTROLLER_BUTTON_START:         return 1u << 3;
-        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:    return 1u << 4;
-        case SDL_CONTROLLER_BUTTON_DPAD_LEFT:     return 1u << 5;
-        case SDL_CONTROLLER_BUTTON_DPAD_UP:       return 1u << 6;
-        case SDL_CONTROLLER_BUTTON_DPAD_DOWN:     return 1u << 7;
-        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return 1u << 8;
-        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  return 1u << 9;
-        case SDL_CONTROLLER_BUTTON_X:             return 1u << 10;
-        case SDL_CONTROLLER_BUTTON_Y:             return 1u << 11;
-        default:                                  return 0;
-    }
-}
-
 SDL_GameController* open_first_controller() {
 #if defined(NDS_HAVE_SDL3)
     int count = 0;
@@ -952,7 +988,7 @@ SDL_GameController* open_first_controller() {
 // How the bottom window's logical coordinates reach the touchscreen.
 struct TouchMapping {
     NdsScreenLayout layout = NdsScreenLayout::Stacked;
-    int logical_width = kScreenWidth;   // stacked/separate bottom canvas
+    NdsScreenPlacement placement{};     // every layout but the book ones
     int canvas_height = kScreenWidth;   // book: logical canvas height
     int bottom_width = kScreenWidth;    // bottom screen texture width
 };
@@ -995,20 +1031,17 @@ void set_touch_from_mouse(float x, float y, bool down,
             true);
         return;
     }
-    // Coordinates are expected in the renderer's logical DS-space.
-    const float bottom_origin =
-        mapping.layout == NdsScreenLayout::Separate ? 0.0f : kScreenHeight;
-    const float left =
-        static_cast<float>((mapping.logical_width - kScreenWidth) / 2);
-    if (!down || x < left || x >= left + kScreenWidth ||
-        y < bottom_origin || y >= bottom_origin + kScreenHeight) {
+    float tx{}, ty{};
+    if (!down || !nds_screen_touch_position(mapping.placement,
+                                            mapping.bottom_width, x, y,
+                                            &tx, &ty)) {
         nds_set_touch(0, 0, false);
         return;
     }
     const auto touch_x = static_cast<uint16_t>(std::clamp<int>(
-        static_cast<int>(x - left), 0, kScreenWidth - 1));
+        static_cast<int>(tx), 0, kScreenWidth - 1));
     const auto touch_y = static_cast<uint16_t>(std::clamp<int>(
-        static_cast<int>(y - bottom_origin), 0, kScreenHeight - 1));
+        static_cast<int>(ty), 0, kScreenHeight - 1));
     nds_set_touch(touch_x, touch_y, true);
 }
 
@@ -1027,67 +1060,71 @@ uint32_t audio_queue_count(const NdsAudioDevice& device, AudioQueue& queue) {
 #endif
 }
 
-uint32_t drain_audio(const NdsAudioDevice& device, AudioQueue& queue,
-                     bool throttle, uint32_t pace_floor, bool& queue_error) {
-    if (!device) return 0;
-    std::array<int16_t, 2048> samples{};
-    for (;;) {
-        const uint32_t frames = nds_spu_read_output(samples.data(), 1024);
-        if (!frames) break;
-        bool pushed = false;
-        while (!pushed) {
+NdsCapture g_capture;
+long g_capture_frame = 0;
+
+struct NativeAudioSink {
+    const NdsAudioDevice& device;
+    AudioQueue& queue;
+    bool pacing = false;
+    uint32_t count() { return audio_queue_count(device, queue); }
+    void wait() {
+        // Source exhaustion begins pacing slack; full-block waits remain idle.
+        if (!pacing || !nds_arm9_native_prepare_idle(1000)) SDL_Delay(1);
+    }
+    recomp_audio_native::Push try_push(const int16_t* samples, uint32_t frames) {
 #if defined(NDS_HAVE_SDL3)
-            const uint32_t queued = audio_queue_count(device, queue);
-            if (kAudioCapacityFrames - queued >= frames) {
-                if (SDL_PutAudioStreamData(device.stream, samples.data(),
-                                           static_cast<int>(
-                                               frames * kAudioFrameBytes))) {
-                    pushed = true;
-                } else {
-                    queue_error = true;
-                    return audio_queue_count(device, queue);
-                }
-            }
+        if (kAudioCapacityFrames - count() < frames)
+            return recomp_audio_native::Push::Full;
+        return SDL_PutAudioStreamData(device.stream, samples,
+            static_cast<int>(frames * kAudioFrameBytes))
+                ? recomp_audio_native::Push::Done : recomp_audio_native::Push::Failed;
 #else
-            SDL_LockAudioDevice(device);
-            if (kAudioCapacityFrames - queue.count >= frames) {
-                const uint32_t first = std::min(
-                    frames, kAudioCapacityFrames - queue.write);
-                std::memcpy(queue.samples.data() + queue.write * 2u,
-                            samples.data(), first * kAudioFrameBytes);
-                if (first < frames)
-                    std::memcpy(queue.samples.data(),
-                                samples.data() + first * 2u,
-                                (frames - first) * kAudioFrameBytes);
-                queue.write = (queue.write + frames) % kAudioCapacityFrames;
-                queue.count += frames;
-                pushed = true;
-            }
-            SDL_UnlockAudioDevice(device);
+        SDL_LockAudioDevice(device);
+        const bool pushed = queue.push(samples, frames);
+        SDL_UnlockAudioDevice(device);
+        return pushed ? recomp_audio_native::Push::Done : recomp_audio_native::Push::Full;
 #endif
-            if (!pushed) {
-                if (!throttle) {
-                    queue_error = true;
-                    return audio_queue_count(device, queue);
-                }
-                SDL_Delay(1);
-            }
+    }
+};
+
+uint32_t drain_audio(const NdsAudioDevice& device, AudioQueue& queue,
+                     bool throttle, uint32_t pace_floor, bool& queue_error,
+                     const std::vector<int16_t>* owned_pcm = nullptr) {
+    if (g_capture.opt.enabled) {
+        // Capture: the mixed output goes to the WAV, never to a device, and
+        // nothing paces the loop.
+        if (owned_pcm) {
+            g_capture.audio(g_capture_frame, owned_pcm->data(), owned_pcm->size() / 2);
+            return 0;
         }
+        std::array<int16_t, 2048> out{};
+        for (;;) {
+            const uint32_t n = nds_spu_read_output(out.data(), 1024);
+            if (!n) break;
+            g_capture.audio(g_capture_frame, out.data(), n);
+        }
+        return 0;
     }
-    // Audio is the host's real-time clock. Never drop a produced block: if the
-    // emulator is faster than the DS cadence, let SDL consume the backlog
-    // before emulating another frame. pace_floor is the current allowance:
-    // kAudioQueueFrames in steady state, temporarily higher right after the
-    // boot prebuffer (the caller decays it a fixed step per frame). The sleep
-    // only stops the queue RISING above the floor — it never forces the queue
-    // down while the emulator is running behind, so a slow stretch spends the
-    // buffered runway instead of having it slept away.
-    uint32_t queued = audio_queue_count(device, queue);
-    while (throttle && queued > pace_floor) {
-        SDL_Delay(1);
-        queued = audio_queue_count(device, queue);
-    }
-    return queued;
+    if (!device) return 0;
+    NativeAudioSink sink{device, queue};
+    size_t pcm_offset = 0;
+    auto source = [&](int16_t* output, uint32_t capacity) {
+        uint32_t frames;
+        if (owned_pcm) {
+            frames = static_cast<uint32_t>(std::min<size_t>(capacity,
+                (owned_pcm->size() - pcm_offset) / 2u));
+            if (frames != 0u) {
+                std::copy_n(owned_pcm->data() + pcm_offset, frames * 2u, output);
+                pcm_offset += frames * 2u;
+            }
+        } else {
+            frames = nds_spu_read_output(output, capacity);
+        }
+        sink.pacing = frames == 0;
+        return frames;
+    };
+    return recomp_audio_native::drain(sink, source, throttle, pace_floor, queue_error);
 }
 
 void clear_audio_queue(const NdsAudioDevice& device, AudioQueue& queue) {
@@ -1097,9 +1134,7 @@ void clear_audio_queue(const NdsAudioDevice& device, AudioQueue& queue) {
     (void)queue;
 #else
     SDL_LockAudioDevice(device);
-    queue.read = 0;
-    queue.write = 0;
-    queue.count = 0;
+    queue.reset();
     SDL_UnlockAudioDevice(device);
 #endif
 }
@@ -1131,6 +1166,13 @@ NdsAudioDevice open_audio_device(AudioQueue& queue,
     NdsAudioDevice device{};
     device.stream = SDL_OpenAudioDeviceStream(
         SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &want, nullptr, nullptr);
+    if (device.stream && queue.output_muted &&
+        !SDL_SetAudioStreamGain(device.stream, 0.0f)) {
+        // An unattended real-device test must never fall back to audible
+        // output if the requested per-stream mute cannot be applied.
+        std::fprintf(stderr, "[sdl] cannot mute audio output: %s\n", SDL_GetError());
+        close_audio(device);
+    }
     if (device.stream &&
         !SDL_SetAudioStreamGetCallback(
             device.stream, audio_stream_underrun_callback, &queue)) {
@@ -1275,8 +1317,19 @@ constexpr const char* kRuntimeScreenLayoutKey = "display.screen_layout";
 constexpr const char* kRuntimeTextureFilterKey = "display.texture_filter";
 constexpr const char* kRuntimeTexturePackKey = "display.texture_pack";
 constexpr const char* kRuntimeTextureSamplingKey = "display.texture_sampling";
+constexpr const char* kRuntimeScreenGapKey = "display.screen_gap";
+constexpr const char* kRuntimeScreenGapSizeKey = "display.screen_gap_size";
 constexpr const char* kRuntimeResumeKey = "system.resume";
 constexpr const char* kRuntimeQuitKey = "system.quit";
+
+// A platform may let the title finish what it is doing, such as a save.
+bool player_may_leave() {
+#if defined(NDS_PLATFORM_EXTENSION)
+    return !nds_platform_extension().close();
+#else
+    return true;
+#endif
+}
 
 struct RuntimeMenuState {
     NdsFrontendOptions* options = nullptr;
@@ -1290,6 +1343,8 @@ struct RuntimeMenuState {
     // Texture filter or pack changed: the loop rebuilds the 3D renderer.
     bool textures_changed = false;
     bool textures_chosen = false;
+    bool mouse_changed = false;
+    bool gap_changed = false;
 };
 
 bool texture_filter_smooth(const NdsFrontendOptions& options) {
@@ -1381,6 +1436,14 @@ int runtime_menu_get_value(void* context, const RecompRuntimeUiItem* item,
         *value_out = state->options->texture_sampling;
         return 1;
     }
+    if (std::strcmp(item->key, kRuntimeScreenGapKey) == 0) {
+        *value_out = state->options->screen_gap;
+        return 1;
+    }
+    if (std::strcmp(item->key, kRuntimeScreenGapSizeKey) == 0) {
+        *value_out = state->options->screen_gap_size;
+        return 1;
+    }
     return 0;
 }
 
@@ -1392,6 +1455,7 @@ int runtime_menu_set_value(void* context, const RecompRuntimeUiItem* item,
         if (value < 10 || value > 400) return 0;
         state->options->relative_mouse_sensitivity =
             static_cast<uint16_t>(value);
+        state->mouse_changed = true;
         std::fprintf(stderr, "[sdl] mouse sensitivity set to %d%%\n", value);
         return 1;
     }
@@ -1427,6 +1491,16 @@ int runtime_menu_set_value(void* context, const RecompRuntimeUiItem* item,
         state->textures_chosen = true;
         return 1;
     }
+    if (std::strcmp(item->key, kRuntimeScreenGapKey) == 0) {
+        state->options->screen_gap = value != 0;
+        state->gap_changed = true;
+        return 1;
+    }
+    if (std::strcmp(item->key, kRuntimeScreenGapSizeKey) == 0) {
+        state->options->screen_gap_size = nds_screen_gap_size(value);
+        state->gap_changed = true;
+        return 1;
+    }
     return 0;
 }
 
@@ -1438,7 +1512,8 @@ int runtime_menu_run_action(void* context, const RecompRuntimeUiItem* item) {
         return 1;
     }
     if (std::strcmp(item->key, kRuntimeQuitKey) == 0) {
-        if (state->running) *state->running = false;
+        if (!player_may_leave()) state->close_requested = true;
+        else if (state->running) *state->running = false;
         return 1;
     }
     return 0;
@@ -1457,22 +1532,29 @@ int runtime_menu_is_enabled(void* context, const RecompRuntimeUiItem* item) {
     if (std::strcmp(item->key, kRuntimeTexturePackKey) == 0)
         return nds_gpu3d_is_accelerated() && nds_texture_pack_available() ? 1
                                                                           : 0;
+    if (std::strcmp(item->key, kRuntimeScreenGapKey) == 0)
+        return state->options->screen_layout == NdsScreenLayout::Stacked;
+    if (std::strcmp(item->key, kRuntimeScreenGapSizeKey) == 0)
+        return state->options->gap_lines() > 0;
     return 1;
 }
 
 void runtime_menu_save(void* context) {
     auto* state = static_cast<RuntimeMenuState*>(context);
     if (!state || !state->options) return;
+    if (!nds_save_runtime_settings(*state->options, state->mouse_changed,
+                                   state->gap_changed))
+        std::fprintf(stderr, "[sdl] could not save runtime settings\n");
+    else
+        state->mouse_changed = state->gap_changed = false;
     const std::string& path = state->options->runtime_settings_path;
-    if (save_runtime_setting(
-            path, "mouse_sensitivity",
-            std::to_string(state->options->relative_mouse_sensitivity)) &&
-        (!state->layout_chosen ||
-         save_runtime_setting(
-             path, "screen_layout",
-             nds_screen_layout_name(state->options->screen_layout))) &&
-        (!state->textures_chosen ||
-         (save_runtime_setting(
+    if (state->layout_chosen &&
+        !save_runtime_setting(
+            path, "screen_layout",
+            nds_screen_layout_name(state->options->screen_layout)))
+        std::fprintf(stderr, "[sdl] could not save the screen layout\n");
+    if (state->textures_chosen &&
+        !(save_runtime_setting(
               path, "texture_filter",
               texture_filter_smooth(*state->options) ? "smooth"
                                                      : "original") &&
@@ -1481,9 +1563,8 @@ void runtime_menu_save(void* context) {
           save_runtime_setting(path, "texture_sampling",
                                state->options->texture_sampling == 1
                                    ? "filtered"
-                                   : "nearest")))) {
-        std::fprintf(stderr, "[sdl] saved runtime settings\n");
-    }
+                                   : "nearest")))
+        std::fprintf(stderr, "[sdl] could not save the texture settings\n");
 }
 
 bool runtime_menu_key_input(SDL_Scancode scancode,
@@ -1548,6 +1629,11 @@ bool runtime_menu_controller_input(SDL_GameControllerButton button,
     }
 }
 
+std::thread::id g_frontend_thread;
+RecompRuntimeUi* g_runtime_menu_ui = nullptr;
+std::vector<uint32_t> g_runtime_menu_surface;
+unsigned g_runtime_menu_width = 0, g_runtime_menu_height = 0;
+
 const uint32_t* runtime_menu_overlay(RecompRuntimeUi* ui,
                                      const uint32_t* pixels,
                                      int width,
@@ -1556,12 +1642,15 @@ const uint32_t* runtime_menu_overlay(RecompRuntimeUi* ui,
         width <= 0 || height <= 0) {
         return pixels;
     }
-    static std::vector<uint32_t> surface;
     const size_t count = static_cast<size_t>(width) *
                          static_cast<size_t>(height);
+    auto& surface = g_runtime_menu_surface;
     surface.assign(pixels, pixels + count);
     recomp_runtime_ui_render_argb8888(
         ui, surface.data(), width, height, width * sizeof(uint32_t));
+    g_runtime_menu_ui = ui;
+    g_runtime_menu_width = static_cast<unsigned>(width);
+    g_runtime_menu_height = static_cast<unsigned>(height);
     return surface.data();
 }
 
@@ -1571,7 +1660,10 @@ struct FrontendPresentation {
     // selects the mirror (book_layout.h).
     bool book = false;
     bool book_left_handed = false;
+    bool pip = false;
     bool gl_top = false;
+    NdsPipCorner pip_corner = NdsPipCorner::BottomRight;
+    NdsPipMainScreen pip_main = NdsPipMainScreen::Top;
     SDL_Window* windows[2]{};
     SDL_Renderer* renderers[2]{};
     SDL_Texture* textures[2]{};
@@ -1584,14 +1676,55 @@ struct FrontendPresentation {
     SDL_Texture* hd_textures[2]{};
     int hd_sizes[2][2]{};
     SDL_Texture* screen_source[2]{};
-    // Logical canvas of each window's renderer (see apply_logical_transform).
-    int logical_sizes[2][2]{};
     uint32_t window_ids[2]{};
     int screen_widths[2]{kScreenWidth, kScreenWidth};
     int canvas_width = kScreenWidth;
-    int configured_sample_scale = 1;
+    int canvas_height = kScreenHeight * 2;
+    int gap = 0;  // DS lines between stacked screens
+    // Per window: the logical canvas its LCDs are arranged on and how that
+    // canvas fits the drawable. Drawing and pointer mapping share it.
+    NdsWindowCanvas canvases[2];
     int sample_scale = 1;
+    uint8_t antialiasing = 0;
 };
+
+#if NDS_STANDARD_REVIEW
+struct ReviewImage {
+    unsigned width=0,height=0;
+    std::vector<unsigned char> rgba;
+    bool valid() const {return width&&height&&rgba.size()==size_t(width)*height*4;}
+};
+bool review_capture_requested=false;
+ReviewImage review_images[2];
+void review_read_renderer(SDL_Renderer *renderer,unsigned index) {
+    auto &image=review_images[index];image={};
+#if defined(NDS_HAVE_SDL3)
+    auto *surface=SDL_RenderReadPixels(renderer,nullptr);if(!surface)return;
+    auto *rgba=SDL_ConvertSurface(surface,SDL_PIXELFORMAT_RGBA32);SDL_DestroySurface(surface);
+    if(!rgba)return;
+    if(rgba->w>0&&rgba->h>0&&uint64_t(rgba->w)*rgba->h<=16000000u){
+        image.width=unsigned(rgba->w);image.height=unsigned(rgba->h);
+        image.rgba.resize(size_t(image.width)*image.height*4);
+        for(unsigned y=0;y<image.height;++y)std::memcpy(image.rgba.data()+size_t(y)*image.width*4,
+            static_cast<const unsigned char *>(rgba->pixels)+size_t(y)*rgba->pitch,size_t(image.width)*4);
+    }
+    SDL_DestroySurface(rgba);
+#else
+    int w=0,h=0;SDL_GetRendererOutputSize(renderer,&w,&h);
+    if(w<=0||h<=0||uint64_t(w)*h>16000000u)return;
+    image.width=unsigned(w);image.height=unsigned(h);image.rgba.resize(size_t(w)*h*4);
+    if(SDL_RenderReadPixels(renderer,nullptr,SDL_PIXELFORMAT_RGBA32,image.rgba.data(),w*4)!=0)image={};
+#endif
+}
+#endif
+void review_present_renderer(SDL_Renderer *renderer,unsigned index) {
+#if NDS_STANDARD_REVIEW
+    if(review_capture_requested)review_read_renderer(renderer,index);
+#else
+    (void)index;
+#endif
+    SDL_RenderPresent(renderer);
+}
 
 // docs/frame_interpolation.md, MVP blend mode. Holds the previous DS frame's
 // post-compositor ARGB pixels per screen plus the scratch the blend is built
@@ -1646,6 +1779,14 @@ uint32_t fullscreen_flags(NdsFullscreenMode mode) {
 void plugin_canvas_destroy();
 
 void destroy_presentation(FrontendPresentation& presentation) {
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    // Interop resources borrow the SDL renderer. Release them while both
+    // that renderer and the producer GL context still exist, including errors.
+    if(nds_survivor_host_enabled()) {
+        nds_compute_host_make_current();
+        nds_survivor_host_stop();
+    }
+#endif
     plugin_canvas_destroy();
     if (presentation.book_menu) SDL_DestroyTexture(presentation.book_menu);
     presentation.book_menu = nullptr;
@@ -1677,7 +1818,7 @@ void destroy_presentation(FrontendPresentation& presentation) {
     presentation.windows[1] = nullptr;
 }
 
-SDL_Renderer* create_renderer(SDL_Window* window) {
+SDL_Renderer* create_renderer(SDL_Window* window,bool survivor_target=false) {
 #if defined(NDS_HAVE_SDL3)
     // Driver order is NOT left to SDL3's default here. SDL3 orders its Windows
     // render drivers direct3d11 first; SDL2 ordered direct3d (D3D9) first, and
@@ -1699,6 +1840,12 @@ SDL_Renderer* create_renderer(SDL_Window* window) {
     // own choice wherever it does not exist (Linux, macOS), then to software.
     // NDS_SDL_RENDER_DRIVER forces a specific driver for diagnosis.
     SDL_Renderer* renderer = nullptr;
+#if defined(_WIN32)
+    if(survivor_target)
+        SDL_SetHint(SDL_HINT_RENDER_DIRECT3D_THREADSAFE,"1");
+#else
+    (void)survivor_target;
+#endif
     if (const char* forced = std::getenv("NDS_SDL_RENDER_DRIVER")) {
         if (forced[0] != '\0') {
             renderer = SDL_CreateRenderer(window, forced);
@@ -1718,6 +1865,7 @@ SDL_Renderer* create_renderer(SDL_Window* window) {
                      name ? name : "(unknown)");
     }
 #else
+    (void)survivor_target;
     SDL_Renderer* renderer = SDL_CreateRenderer(
         window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_TARGETTEXTURE);
     if (!renderer)
@@ -1728,6 +1876,10 @@ SDL_Renderer* create_renderer(SDL_Window* window) {
 
 SDL_Window* create_window(const char* title, int x, int y, int w, int h,
                           uint64_t flags) {
+    // Unattended frontend/GPU checks must not show or activate desktop windows.
+    if (const char* hidden = std::getenv("NDS_FRONTEND_HIDDEN");
+        hidden && std::strcmp(hidden, "1") == 0)
+        flags |= SDL_WINDOW_HIDDEN;
 #if defined(NDS_HAVE_SDL3)
     SDL_Window* window = SDL_CreateWindow(
         title, w, h, static_cast<SDL_WindowFlags>(flags));
@@ -1744,64 +1896,6 @@ bool set_window_fullscreen(SDL_Window* window, NdsFullscreenMode mode) {
     return SDL_SetWindowFullscreen(window, mode != NdsFullscreenMode::Off);
 #else
     return SDL_SetWindowFullscreen(window, fullscreen_flags(mode)) == 0;
-#endif
-}
-
-// Integer-scaled, centred logical canvas. SDL3's logical presentation
-// composites through a logical-size intermediate, which squashes any texture
-// denser than the canvas (an HD capture image) back to native, so on SDL3 the
-// same mapping is applied as render scale + viewport, which transform draw
-// calls instead. Re-applied every frame so window resizes take effect.
-bool apply_logical_transform(SDL_Renderer* renderer, int width, int height) {
-#if defined(NDS_HAVE_SDL3)
-    if (!renderer || width <= 0 || height <= 0) return false;
-    int output_w = 0;
-    int output_h = 0;
-    if (!SDL_GetCurrentRenderOutputSize(renderer, &output_w, &output_h))
-        return false;
-    float scale = static_cast<float>(
-        std::min(output_w / width, output_h / height));
-    if (scale < 1.0f)   // window smaller than the canvas: shrink to fit
-        scale = std::min(static_cast<float>(output_w) / width,
-                         static_cast<float>(output_h) / height);
-    if (scale <= 0.0f) return false;
-    static int logged_w = -1;
-    static int logged_h = -1;
-    if (output_w != logged_w || output_h != logged_h) {
-        logged_w = output_w;
-        logged_h = output_h;
-        int window_w = 0;
-        int window_h = 0;
-        SDL_GetWindowSize(SDL_GetRenderWindow(renderer), &window_w, &window_h);
-        std::fprintf(stderr,
-            "[sdl] render output %dx%d (window %dx%d, display scale %.2f), "
-            "canvas %dx%d at %.2fx\n",
-            output_w, output_h, window_w, window_h,
-            SDL_GetWindowDisplayScale(SDL_GetRenderWindow(renderer)),
-            width, height, static_cast<double>(scale));
-    }
-    // The viewport is in scaled (logical) units.
-    const SDL_Rect viewport{
-        static_cast<int>((output_w / scale - width) / 2.0f),
-        static_cast<int>((output_h / scale - height) / 2.0f),
-        width, height};
-    return SDL_SetRenderScale(renderer, scale, scale) &&
-           SDL_SetRenderViewport(renderer, &viewport);
-#else
-    (void)renderer;
-    (void)width;
-    (void)height;
-    return true;
-#endif
-}
-
-bool set_render_logical_size(SDL_Renderer* renderer, int width, int height) {
-#if defined(NDS_HAVE_SDL3)
-    return SDL_SetRenderLogicalPresentation(
-               renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED) &&
-           apply_logical_transform(renderer, width, height);
-#else
-    return SDL_RenderSetLogicalSize(renderer, width, height) == 0;
 #endif
 }
 
@@ -1828,44 +1922,81 @@ int window_refresh_hz(SDL_Window* window) {
 #endif
 }
 
+// Drawable size in pixels of one presentation window: the SDL renderer's
+// output when it has one, otherwise the GL window's drawable.
+bool window_pixel_size(const FrontendPresentation& presentation, int window,
+                       int* width, int* height) {
+    *width = *height = 0;
+    SDL_Renderer* renderer = presentation.renderers[window];
+    if (presentation.gl_top && (window == 0 || presentation.pip)) renderer = nullptr;
+#if defined(NDS_HAVE_SDL3)
+    if (renderer) return SDL_GetCurrentRenderOutputSize(renderer, width, height);
+    return presentation.windows[window] &&
+           SDL_GetWindowSizeInPixels(presentation.windows[window], width, height);
+#else
+    if (renderer) return SDL_GetRendererOutputSize(renderer, width, height) == 0;
+    if (!presentation.windows[window]) return false;
+    SDL_GL_GetDrawableSize(presentation.windows[window], width, height);
+    return *width > 0 && *height > 0;
+#endif
+}
+
+// One SDL renderer's canvas fitted to its current drawable. All SDL drawing
+// below is expressed in canvas coordinates and mapped here.
+struct CanvasView {
+    SDL_Renderer* renderer = nullptr;
+    NdsWindowCanvas canvas;
+    NdsPresentationLayout layout;
+    SDL_FRect map(const SDL_Rect& r) const {
+        const auto p = nds_canvas_rect_to_pixels(layout, canvas, r.x, r.y, r.w, r.h);
+        return {p.x, p.y, p.w, p.h};
+    }
+};
+
+CanvasView canvas_view(const FrontendPresentation& presentation, int window) {
+    CanvasView view;
+    view.renderer = presentation.renderers[window];
+    view.canvas = presentation.canvases[window];
+    int width = 0, height = 0;
+    if (window_pixel_size(presentation, window, &width, &height))
+        view.layout = nds_canvas_layout(view.canvas, width, height);
+    return view;
+}
+
 void convert_mouse_event_to_logical_coordinates(
     SDL_Event& event, const FrontendPresentation& presentation) {
+    const bool button = event.type == SDL_MOUSEBUTTONDOWN ||
+                        event.type == SDL_MOUSEBUTTONUP;
+    if (!button && event.type != SDL_MOUSEMOTION) return;
+    const uint32_t window_id = button ? event.button.windowID : event.motion.windowID;
+    const int window = window_id == presentation.window_ids[0] ? 0 :
+                       window_id == presentation.window_ids[1] ? 1 : -1;
+    if (window < 0 || !presentation.canvases[window].valid()) return;
+    int window_width = 0, window_height = 0, pixel_width = 0, pixel_height = 0;
+    SDL_GetWindowSize(presentation.windows[window], &window_width, &window_height);
+    if (!window_pixel_size(presentation, window, &pixel_width, &pixel_height)) return;
+    // A frame a title plugin drew has the drawable's own pixels as its canvas.
+    const bool plugin_canvas = window == 0 && nds_title_plugin_presented();
+    auto convert = [&](auto& mouse) {
+        float x = 0.0f, y = 0.0f;
+        if (plugin_canvas) {
+            if (window_width <= 0 || window_height <= 0) return;
+            x = float(mouse.x) * float(pixel_width) / float(window_width);
+            y = float(mouse.y) * float(pixel_height) / float(window_height);
+        } else
+        nds_window_point_to_canvas(presentation.canvases[window],
+            window_width, window_height, pixel_width, pixel_height,
+            float(mouse.x), float(mouse.y), &x, &y);
 #if defined(NDS_HAVE_SDL3)
-    auto renderer_for_window = [&](uint32_t window_id) -> SDL_Renderer* {
-        for (int screen = 0; screen < 2; ++screen) {
-            if (window_id == presentation.window_ids[screen])
-                return presentation.renderers[screen];
-        }
-        return nullptr;
-    };
-    if (event.type == SDL_MOUSEBUTTONDOWN ||
-        event.type == SDL_MOUSEBUTTONUP) {
-        if (SDL_Renderer* renderer =
-                renderer_for_window(event.button.windowID)) {
-            float x = event.button.x;
-            float y = event.button.y;
-            if (SDL_RenderCoordinatesFromWindow(
-                    renderer, event.button.x, event.button.y, &x, &y)) {
-                event.button.x = x;
-                event.button.y = y;
-            }
-        }
-    } else if (event.type == SDL_MOUSEMOTION) {
-        if (SDL_Renderer* renderer =
-                renderer_for_window(event.motion.windowID)) {
-            float x = event.motion.x;
-            float y = event.motion.y;
-            if (SDL_RenderCoordinatesFromWindow(
-                    renderer, event.motion.x, event.motion.y, &x, &y)) {
-                event.motion.x = x;
-                event.motion.y = y;
-            }
-        }
-    }
+        mouse.x = x;
+        mouse.y = y;
 #else
-    (void)event;
-    (void)presentation;
+        mouse.x = static_cast<int>(std::floor(x));
+        mouse.y = static_cast<int>(std::floor(y));
 #endif
+    };
+    if (button) convert(event.button);
+    else convert(event.motion);
 }
 
 bool set_texture_scale_nearest(SDL_Texture* texture) {
@@ -1886,59 +2017,45 @@ bool set_texture_scale_linear(SDL_Texture* texture) {
 #endif
 }
 
-void render_texture(SDL_Renderer* renderer, SDL_Texture* texture,
-                    const SDL_Rect* destination) {
+// Whole current render target (the supersampling intermediate).
+void render_texture_fill_target(SDL_Renderer* renderer, SDL_Texture* texture) {
 #if defined(NDS_HAVE_SDL3)
-    SDL_FRect dst{};
-    const SDL_FRect* dst_ptr = nullptr;
-    if (destination) {
-        dst.x = static_cast<float>(destination->x);
-        dst.y = static_cast<float>(destination->y);
-        dst.w = static_cast<float>(destination->w);
-        dst.h = static_cast<float>(destination->h);
-        dst_ptr = &dst;
-    }
-    SDL_RenderTexture(renderer, texture, nullptr, dst_ptr);
+    SDL_RenderTexture(renderer, texture, nullptr, nullptr);
 #else
-    SDL_RenderCopy(renderer, texture, nullptr, destination);
+    SDL_RenderCopy(renderer, texture, nullptr, nullptr);
 #endif
 }
 
-// `destination` is the unrotated rectangle; the texture turns `degrees`
-// clockwise about its centre.
-void render_texture_rotated(SDL_Renderer* renderer, SDL_Texture* texture,
+// `destination` is the unrotated canvas rectangle; the texture turns
+// `degrees` clockwise about its centre.
+void render_texture_rotated(const CanvasView& view, SDL_Texture* texture,
                             const SDL_Rect& destination, double degrees) {
+    const SDL_FRect dst = view.map(destination);
 #if defined(NDS_HAVE_SDL3)
-    const SDL_FRect dst{static_cast<float>(destination.x),
-                        static_cast<float>(destination.y),
-                        static_cast<float>(destination.w),
-                        static_cast<float>(destination.h)};
-    SDL_RenderTextureRotated(renderer, texture, nullptr, &dst, degrees,
+    SDL_RenderTextureRotated(view.renderer, texture, nullptr, &dst, degrees,
                              nullptr, SDL_FLIP_NONE);
 #else
-    SDL_RenderCopyEx(renderer, texture, nullptr, &destination, degrees,
-                     nullptr, SDL_FLIP_NONE);
+    SDL_RenderCopyExF(view.renderer, texture, nullptr, &dst, degrees,
+                      nullptr, SDL_FLIP_NONE);
 #endif
 }
 
-void render_line(SDL_Renderer* renderer, int x1, int y1, int x2, int y2) {
+void render_texture(const CanvasView& view, SDL_Texture* texture,
+                    const SDL_Rect& destination) {
+    const SDL_FRect dst = view.map(destination);
 #if defined(NDS_HAVE_SDL3)
-    SDL_RenderLine(renderer, static_cast<float>(x1), static_cast<float>(y1),
-                   static_cast<float>(x2), static_cast<float>(y2));
+    SDL_RenderTexture(view.renderer, texture, nullptr, &dst);
 #else
-    SDL_RenderDrawLine(renderer, x1, y1, x2, y2);
+    SDL_RenderCopyF(view.renderer, texture, nullptr, &dst);
 #endif
 }
 
-void fill_rect(SDL_Renderer* renderer, const SDL_Rect& rect) {
+void fill_rect(const CanvasView& view, const SDL_Rect& rect) {
+    const SDL_FRect frect = view.map(rect);
 #if defined(NDS_HAVE_SDL3)
-    const SDL_FRect frect{static_cast<float>(rect.x),
-                          static_cast<float>(rect.y),
-                          static_cast<float>(rect.w),
-                          static_cast<float>(rect.h)};
-    SDL_RenderFillRect(renderer, &frect);
+    SDL_RenderFillRect(view.renderer, &frect);
 #else
-    SDL_RenderFillRect(renderer, &rect);
+    SDL_RenderFillRectF(view.renderer, &frect);
 #endif
 }
 
@@ -1992,9 +2109,10 @@ const char* notice_glyph(char ch) {
     }
 }
 
-void draw_savestate_notice(SDL_Renderer* renderer,
+void draw_savestate_notice(const CanvasView& view,
                            const SDL_Rect& screen,
                            const char* text) {
+    SDL_Renderer* renderer = view.renderer;
     if (!renderer || !text || !*text) return;
     constexpr int kColumns = 40;
     constexpr int kRows = 5;
@@ -2005,7 +2123,7 @@ void draw_savestate_notice(SDL_Renderer* renderer,
                               kColumns * kGlyphWidth + 6,
                               kRows * kGlyphHeight + 4};
     SDL_SetRenderDrawColor(renderer, 10, 10, 10, 255);
-    fill_rect(renderer, background);
+    fill_rect(view, background);
     SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
     int row = 0;
     int column = 0;
@@ -2023,7 +2141,7 @@ void draw_savestate_notice(SDL_Renderer* renderer,
                 const SDL_Rect pixel{
                     background.x + 3 + column * kGlyphWidth + gx,
                     background.y + 2 + row * kGlyphHeight + gy, 1, 1};
-                fill_rect(renderer, pixel);
+                fill_rect(view, pixel);
             }
         }
         ++column;
@@ -2038,6 +2156,9 @@ bool create_presentation(const NdsFrontendOptions& options,
     presentation.book = nds_screen_layout_is_book(options.screen_layout);
     presentation.book_left_handed =
         options.screen_layout == NdsScreenLayout::BookLeftHanded;
+    presentation.pip = options.screen_layout == NdsScreenLayout::PictureInPicture;
+    presentation.pip_corner = options.pip_corner;
+    presentation.pip_main = nds_pip_swap_allowed(options) ? options.pip_main_screen : NdsPipMainScreen::Top;
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     const char* direct_selection =
         std::getenv("NDS_COMPUTE_DIRECT_PRESENT");
@@ -2047,18 +2168,18 @@ bool create_presentation(const NdsFrontendOptions& options,
     const bool direct_top_requested =
         (options.adaptive_screens & NDS_ADAPTIVE_TOP) != 0u ||
         options.internal_resolution > 1u;
-    presentation.gl_top = presentation.separate &&
+    presentation.gl_top = (presentation.separate ||
+        (presentation.pip && nds_survivor_host_requested())) &&
         allow_gl_top &&
-        direct_top_requested &&
+        (direct_top_requested || nds_survivor_host_requested()) &&
         nds_gpu3d_renderer_prefers_compute() &&
         direct_enabled;
 #endif
-    const int aa_scale = options.antialiasing >= 8 ? 4 :
+    presentation.antialiasing = options.antialiasing;
+    const int aa_scale = presentation.gl_top ? 1 : options.antialiasing >= 8 ? 4 :
                          options.antialiasing >= 4 ? 3 :
                          options.antialiasing >= 2 ? 2 : 1;
-    presentation.configured_sample_scale =
-        std::max<int>(options.supersampling, aa_scale);
-    presentation.sample_scale = presentation.configured_sample_scale;
+    presentation.sample_scale = std::max<int>(options.supersampling, aa_scale);
     for (int screen = 0; screen < 2; ++screen) {
         const uint8_t bit = static_cast<uint8_t>(1u << screen);
         if ((options.adaptive_screens & bit) &&
@@ -2070,17 +2191,25 @@ bool create_presentation(const NdsFrontendOptions& options,
     presentation.canvas_width = std::max(
         presentation.screen_widths[0],
         presentation.screen_widths[1]);
-    // Book: two turned screens side by side, as tall as the widest screen.
+    if (presentation.pip)
+        presentation.canvas_width = presentation.screen_widths[presentation.pip_main == NdsPipMainScreen::Bottom ? 1 : 0];
+    presentation.gap = options.gap_lines();
+    // Book: two turned screens side by side, as tall as the widest screen
+    // (canvas_width stays the widest screen's width).
+    presentation.canvas_height =
+        presentation.book ? presentation.canvas_width
+        : presentation.pip || presentation.separate ? kScreenHeight
+        : kScreenHeight * 2 + presentation.gap;
+    const int first_scale = presentation.book && options.window_scale
+        ? options.window_scale : kWindowScale;
     const int first_width = presentation.book
-        ? 2 * kBookAreaWidth * kWindowScale
+        ? 2 * kBookAreaWidth * first_scale
         : (presentation.separate ? presentation.screen_widths[0]
                                  : presentation.canvas_width) * kWindowScale;
-    const int first_height = presentation.book
-        ? presentation.canvas_width * kWindowScale
-        : presentation.separate ? kScreenHeight * kWindowScale
-                                : kScreenHeight * 2 * kWindowScale;
+    const int first_height = presentation.canvas_height * first_scale;
     const uint64_t top_window_flags =
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
+        (g_capture.opt.enabled ? static_cast<uint64_t>(SDL_WINDOW_HIDDEN) : 0u) |
         (presentation.gl_top
              ? static_cast<uint64_t>(SDL_WINDOW_OPENGL) : 0u);
     presentation.windows[0] = create_window(
@@ -2092,6 +2221,43 @@ bool create_presentation(const NdsFrontendOptions& options,
     if (!presentation.windows[0]) {
         std::fprintf(stderr, "[sdl] window failed: %s\n", SDL_GetError());
         return false;
+    }
+    NdsInitialWindowSize initial_size{
+        presentation.screen_widths[0] * kWindowScale,
+        presentation.screen_widths[1] * kWindowScale, first_height};
+    if (options.window_scale && !presentation.book) {
+        SDL_Rect usable{};
+        float coordinate_scale = 1.0f;
+#if defined(NDS_HAVE_SDL3)
+        const auto display = SDL_GetDisplayForWindow(presentation.windows[0]);
+        SDL_GetDisplayUsableBounds(display, &usable);
+        const float density = SDL_GetWindowPixelDensity(presentation.windows[0]);
+        if (density > 0)
+            coordinate_scale = SDL_GetWindowDisplayScale(presentation.windows[0]) / density;
+#else
+        const int display = SDL_GetWindowDisplayIndex(presentation.windows[0]);
+        SDL_GetDisplayUsableBounds(display, &usable);
+#endif
+        initial_size = nds_initial_window_size(
+            presentation.screen_widths[0], presentation.screen_widths[1],
+            presentation.separate || presentation.pip, options.window_scale, coordinate_scale,
+            usable.w, usable.h, presentation.gap);
+        SDL_SetWindowSize(presentation.windows[0],
+            presentation.pip ? (presentation.pip_main == NdsPipMainScreen::Bottom ? initial_size.bottom_width : initial_size.top_width) : presentation.separate ? initial_size.top_width
+                : std::max(initial_size.top_width, initial_size.bottom_width),
+            initial_size.height);
+        SDL_SetWindowPosition(presentation.windows[0],
+            SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        if (presentation.separate && usable.w > 96) {
+            const int pair_width = initial_size.top_width + initial_size.bottom_width + 32;
+            SDL_SetWindowPosition(presentation.windows[0],
+                usable.x + (usable.w - pair_width) / 2,
+                usable.y + (usable.h - initial_size.height) / 2);
+        }
+        std::fprintf(stderr,
+            "[sdl] initial window scale=%u dpi=%.3f top=%dx%d bottom=%dx%d\n",
+            options.window_scale, coordinate_scale, initial_size.top_width,
+            initial_size.height, initial_size.bottom_width, initial_size.height);
     }
     if (!presentation.gl_top) {
         presentation.renderers[0] = create_renderer(presentation.windows[0]);
@@ -2108,10 +2274,10 @@ bool create_presentation(const NdsFrontendOptions& options,
         SDL_GetWindowPosition(presentation.windows[0], &top_x, &top_y);
         presentation.windows[1] = create_window(
             "ndsrecomp - Bottom Screen",
-            top_x + presentation.screen_widths[0] * kWindowScale + 32,
+            top_x + initial_size.top_width + 32,
             top_y,
-            presentation.screen_widths[1] * kWindowScale,
-            kScreenHeight * kWindowScale,
+            initial_size.bottom_width,
+            initial_size.height,
             SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
         if (!presentation.windows[1]) {
             std::fprintf(stderr, "[sdl] bottom window failed: %s\n",
@@ -2120,13 +2286,22 @@ bool create_presentation(const NdsFrontendOptions& options,
             return false;
         }
         presentation.renderers[1] =
-            create_renderer(presentation.windows[1]);
+            create_renderer(presentation.windows[1]
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+                ,presentation.gl_top&&nds_survivor_host_requested()
+#endif
+            );
         if (!presentation.renderers[1]) {
             std::fprintf(stderr, "[sdl] bottom renderer failed: %s\n",
                          SDL_GetError());
             destroy_presentation(presentation);
             return false;
         }
+#if defined(NDS_HAVE_SDL3)
+        if (!nds_parent_touch_window(presentation.windows[1], presentation.windows[0])) {
+            std::fprintf(stderr, "[sdl] touch-window parent failed: %s\n", SDL_GetError());
+        }
+#endif
     } else {
         presentation.windows[1] = presentation.windows[0];
         presentation.renderers[1] = presentation.renderers[0];
@@ -2143,30 +2318,28 @@ bool create_presentation(const NdsFrontendOptions& options,
         return false;
     }
 
+    // Window canvases: stacked and separate LCDs present at whole-pixel
+    // multiples; picture-in-picture uses the largest contained fit. A
+    // separate GL top window maps no pointer (its LCD is not touchable).
+    if (presentation.separate) {
+        for (int screen = 0; screen < 2; ++screen)
+            presentation.canvases[screen] = {presentation.screen_widths[screen],
+                                             kScreenHeight, NdsCanvasFit::Integer};
+        if (presentation.gl_top) presentation.canvases[0] = {};
+    } else if (presentation.book) {
+        presentation.canvases[0] = {2 * kBookAreaWidth, presentation.canvas_height,
+                                    NdsCanvasFit::Integer};
+        presentation.canvases[1] = presentation.canvases[0];
+    } else {
+        presentation.canvases[0] = {presentation.canvas_width, presentation.canvas_height,
+            presentation.pip ? NdsCanvasFit::Adaptive : NdsCanvasFit::Integer};
+        presentation.canvases[1] = presentation.canvases[0];
+    }
     for (int screen = 0; screen < 2; ++screen) {
-        if (screen == 0 && presentation.gl_top) {
+        if ((screen == 0 || presentation.pip) && presentation.gl_top) {
             presentation.window_ids[screen] =
                 SDL_GetWindowID(presentation.windows[screen]);
             continue;
-        }
-        const int logical_height =
-            presentation.book ? presentation.canvas_width
-            : !presentation.separate && screen == 0
-                ? kScreenHeight * 2 : kScreenHeight;
-        if (screen == 0 || presentation.separate) {
-            presentation.logical_sizes[screen][0] =
-                presentation.book ? 2 * kBookAreaWidth
-                : presentation.separate
-                    ? presentation.screen_widths[screen]
-                    : presentation.canvas_width;
-            presentation.logical_sizes[screen][1] = logical_height;
-            set_render_logical_size(presentation.renderers[screen],
-                                    presentation.logical_sizes[screen][0],
-                                    presentation.logical_sizes[screen][1]);
-#if !defined(NDS_HAVE_SDL3)
-            SDL_RenderSetIntegerScale(presentation.renderers[screen],
-                                      SDL_TRUE);
-#endif
         }
         presentation.textures[screen] = SDL_CreateTexture(
             presentation.renderers[screen], SDL_PIXELFORMAT_ARGB8888,
@@ -2214,8 +2387,9 @@ bool create_presentation(const NdsFrontendOptions& options,
     return true;
 }
 
-void render_screen(FrontendPresentation& presentation, int screen,
-                   const SDL_Rect& destination, double degrees = 0.0) {
+void render_screen(FrontendPresentation& presentation, const CanvasView& view,
+                   int screen, const SDL_Rect& destination, uint8_t opacity = 255,
+                   double degrees = 0.0) {
     SDL_Renderer* renderer = presentation.renderers[screen];
     SDL_Texture* source = presentation.screen_source[screen]
         ? presentation.screen_source[screen] : presentation.textures[screen];
@@ -2226,14 +2400,27 @@ void render_screen(FrontendPresentation& presentation, int screen,
         SDL_SetRenderTarget(renderer, presentation.sample_targets[screen]);
         SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
         SDL_RenderClear(renderer);
-        render_texture(renderer, source, nullptr);
+        render_texture_fill_target(renderer, source);
         SDL_SetRenderTarget(renderer, nullptr);
         source = presentation.sample_targets[screen];
     }
+    // Apply PiP alpha only on the final copy, never the SSAA intermediate.
+    SDL_BlendMode blend{};
+    uint8_t alpha = 255;
+    if (opacity != 255) {
+        SDL_GetTextureBlendMode(source, &blend);
+        SDL_GetTextureAlphaMod(source, &alpha);
+        SDL_SetTextureBlendMode(source, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureAlphaMod(source, opacity);
+    }
     if (degrees != 0.0)
-        render_texture_rotated(renderer, source, destination, degrees);
+        render_texture_rotated(view, source, destination, degrees);
     else
-        render_texture(renderer, source, &destination);
+        render_texture(view, source, destination);
+    if (opacity != 255) {
+        SDL_SetTextureAlphaMod(source, alpha);
+        SDL_SetTextureBlendMode(source, blend);
+    }
 }
 
 // Book layout: the unrotated rectangle that, turned a quarter turn about its
@@ -2253,45 +2440,23 @@ struct PresentationTicks {
     uint64_t upload = 0;
     uint64_t draw = 0;
     uint64_t swap = 0;
+    uint64_t pool_wait = 0, gl_setup = 0, gl_error = 0, overlay = 0;
     bool ok = true;
 };
 
-// All-or-nothing. The only fallible step is the renderer rebuild, so it runs
-// FIRST and nothing else is touched until it has succeeded: a failed apply
-// leaves the readback latency, the sample scale and the HD emit flag exactly
-// as the currently installed stage left them, so the caller can report the
-// stage that is actually running.
-bool apply_performance_governor_stage(
-        const NdsFrontendOptions& options,
-        FrontendPresentation& presentation,
-        uint8_t stage) {
-    const uint8_t target_scale =
-        stage >= 2u ? 1u : options.internal_resolution;
-    if (!nds_gpu3d_set_runtime_internal_scale(target_scale)) {
-        std::fprintf(stderr,
-                     "[governor] could not apply internal scale %u\n",
-                     static_cast<unsigned>(target_scale));
-        return false;
-    }
-    nds_gpu3d_set_display_readback_latency(stage >= 1u);
-    presentation.sample_scale =
-        stage >= 2u ? 1 : presentation.configured_sample_scale;
-    nds_gpu2d_set_hd_emit(target_scale > 1u && presentation.gl_top);
-    return true;
+// Four one-canvas-pixel arms with a 3-pixel gap, as inclusive segments.
+void draw_stylus_cross(const CanvasView& view, int x, int y) {
+    SDL_SetRenderDrawColor(view.renderer, 255, 255, 255, 255);
+    fill_rect(view, SDL_Rect{x - 5, y, 4, 1});
+    fill_rect(view, SDL_Rect{x + 2, y, 4, 1});
+    fill_rect(view, SDL_Rect{x, y - 5, 1, 4});
+    fill_rect(view, SDL_Rect{x, y + 2, 1, 4});
 }
 
-void draw_stylus_cross(SDL_Renderer* renderer, int x, int y) {
-    SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-    render_line(renderer, x - 5, y, x - 2, y);
-    render_line(renderer, x + 2, y, x + 5, y);
-    render_line(renderer, x, y - 5, x, y - 2);
-    render_line(renderer, x, y + 2, x, y + 5);
-}
-
-void draw_virtual_stylus(SDL_Renderer* renderer, const SDL_Rect& destination,
+void draw_virtual_stylus(const CanvasView& view, const SDL_Rect& destination,
                          float stylus_x, float stylus_y) {
     draw_stylus_cross(
-        renderer,
+        view,
         destination.x + static_cast<int>(
             std::lround(stylus_x * destination.w / 256.0f)),
         destination.y + static_cast<int>(
@@ -2300,7 +2465,7 @@ void draw_virtual_stylus(SDL_Renderer* renderer, const SDL_Rect& destination,
 
 // Book layout: the stylus position (native 256-wide touch coordinates) on
 // the turned bottom screen.
-void draw_book_virtual_stylus(SDL_Renderer* renderer,
+void draw_book_virtual_stylus(const CanvasView& view,
                               const FrontendPresentation& presentation,
                               float stylus_x, float stylus_y) {
     const int width = presentation.screen_widths[1];
@@ -2312,13 +2477,13 @@ void draw_book_virtual_stylus(SDL_Renderer* renderer,
         presentation.book_left_handed, area,
         stylus_x + static_cast<float>((width - kScreenWidth) / 2), stylus_y,
         &x, &y);
-    draw_stylus_cross(renderer, static_cast<int>(std::lround(x)),
+    draw_stylus_cross(view, static_cast<int>(std::lround(x)),
                       static_cast<int>(std::lround(y)));
 }
 
 // Book layout: composite the open runtime menu onto a transparent upright
 // surface the size of the canvas and blend it over both turned screens.
-void draw_book_menu(FrontendPresentation& presentation,
+void draw_book_menu(FrontendPresentation& presentation, const CanvasView& view,
                     RecompRuntimeUi* runtime_ui) {
     if (!runtime_ui || !recomp_runtime_ui_is_open(runtime_ui)) return;
     SDL_Renderer* renderer = presentation.renderers[0];
@@ -2344,7 +2509,7 @@ void draw_book_menu(FrontendPresentation& presentation,
         if (pixel == 0xFF000000u) pixel = 0xB0000000u;
     SDL_UpdateTexture(presentation.book_menu, nullptr, surface.data(),
                       width * sizeof(uint32_t));
-    render_texture(renderer, presentation.book_menu, nullptr);
+    render_texture(view, presentation.book_menu, SDL_Rect{0, 0, width, height});
 }
 
 // ---- Title plugin presentation (plugin_api/nds_title_plugin.h) ----------
@@ -2724,22 +2889,12 @@ void suspend_hd_capture_for_wide_3d(bool suspend) {
 // Lets the title plugin draw the single window. Its canvas is the window's
 // render output in pixels, so a remaster layout can use any window shape;
 // mouse events convert through the transform the last frame used, so they
-// arrive in the same pixels. When the plugin declines, the frontend's own
-// logical canvas (`width` x `height`) comes back. True when it drew.
+// arrive in the same pixels (convert_mouse_event_to_logical_coordinates).
+// True when it drew; the frontend's own canvas is drawn otherwise.
 bool present_through_plugin(FrontendPresentation& presentation,
-                            SDL_Renderer* renderer, int width, int height,
+                            SDL_Renderer* renderer,
                             double screen_degrees) {
     if (!nds_title_plugin_active()) return false;
-#if defined(NDS_HAVE_SDL3)
-    SDL_SetRenderLogicalPresentation(renderer, 0, 0,
-                                     SDL_LOGICAL_PRESENTATION_DISABLED);
-    SDL_SetRenderScale(renderer, 1.0f, 1.0f);
-    SDL_SetRenderViewport(renderer, nullptr);
-#else
-    SDL_RenderSetLogicalSize(renderer, 0, 0);
-    SDL_RenderSetScale(renderer, 1.0f, 1.0f);
-    SDL_RenderSetViewport(renderer, nullptr);
-#endif
     int output_w = 0, output_h = 0;
     render_output_size(renderer, &output_w, &output_h);
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
@@ -2755,9 +2910,6 @@ bool present_through_plugin(FrontendPresentation& presentation,
                             plugin_source_size, plugin_draw, plugin_fill,
                             plugin_clip, plugin_image, plugin_keep_3d,
                             plugin_tint};
-    (void)width;
-    (void)height;
-    // The caller re-applies its logical transform when this declines.
     const bool drew = nds_title_plugin_present(&draw);
     plugin_clip(nullptr);
     plugin_tint(0xFFFFFFu);
@@ -2765,6 +2917,85 @@ bool present_through_plugin(FrontendPresentation& presentation,
         drew && (g_canvas.wide3d_fresh || g_canvas.wide3d_blend_fresh));
     return drew;
 }
+
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+// Two native-sized slots. Only the producer writes the building slot; main
+// presents the prior completed slot, then joins before consuming/reusing either
+// slot or touching live simulation. No CPU images grow with internal scale.
+struct OwnedPresentationFrame {
+    std::vector<uint32_t> pixels[2], native_top, hd_top, hd_below, objects, raster;
+    std::vector<int16_t> pcm;
+    NdsComputePresentationFrame gl{};
+    uint16_t widths[2]{256,256};
+    uint64_t system_timestamp{}, audio_epoch{}, digest_epoch{}, job{}, adaptive_ticks{};
+    uint64_t emu_begin{}, emu_end{}, cycles_begin{}, cycles_end{};
+    bool direct{}, valid{}, powered_off{};
+
+    void Capture(const NdsFrontendOptions& options, bool gl_top) {
+        valid=false; gl={}; pcm.clear();
+        powered_off=nds_powered_off();
+        if (powered_off || nds_gpu3d_compute_runtime_failed()) return;
+        if(nds_survivor_host_enabled() &&
+           (gl.survivors=nds_gpu2d_survivor_current())) {
+            for(unsigned screen=0;screen<2;++screen) {
+                widths[screen]=gl.survivors->widths[screen];
+                const auto* base=gl.survivors->native_base[screen];
+                pixels[screen].assign(base,base+256u*192u);
+            }
+            native_top.clear();direct=true;adaptive_ticks=0;
+            gl.scale=nds_gpu3d_internal_scale();
+        } else {
+        const auto* native=nds_gpu2d_framebuffer(0);
+        native_top.assign(native,native+256u*192u);
+        const uint32_t* top=native;
+        const uint32_t* bottom=nds_gpu2d_framebuffer(1);
+        widths[0]=widths[1]=256;
+        nds_gpu2d_invalidate_hd_frame();
+        direct=nds_gpu2d_direct_present_frame_active();
+        const auto start=SDL_GetPerformanceCounter();
+        const bool native_hd=gl_top && nds_gpu3d_internal_scale()>1u &&
+                             nds_gpu3d_output_width()==256u;
+        if (((options.adaptive_screens & NDS_ADAPTIVE_TOP) || native_hd) && !direct)
+            top=nds_gpu2d_adaptive_framebuffer(0,&widths[0]);
+        else if (direct) widths[0]=nds_gpu3d_output_width();
+        if (options.adaptive_screens & NDS_ADAPTIVE_BOTTOM)
+            bottom=nds_gpu2d_adaptive_framebuffer(1,&widths[1]);
+        adaptive_ticks=SDL_GetPerformanceCounter()-start;
+        pixels[0].assign(top,top+(direct ? 256u : widths[0])*192u);
+        pixels[1].assign(bottom,bottom+widths[1]*192u);
+        gl.has_direct=nds_gpu2d_direct_frame(&gl.direct);
+        if (gl.has_direct) {
+            objects.assign(gl.direct.object_pixels,
+                           gl.direct.object_pixels+gl.direct.width*192u);
+            gl.direct.object_pixels=objects.data();
+            if (gl.direct.raster_params) {
+                raster.assign(gl.direct.raster_params,gl.direct.raster_params+192u*4u);
+                gl.direct.raster_params=raster.data();
+            }
+        }
+        gl.has_hd=nds_gpu2d_hd_frame_peek(&gl.hd);
+        if (gl.has_hd) {
+            const size_t count=size_t(gl.hd.width)*192u*2u;
+            hd_top.assign(gl.hd.top_pixels,gl.hd.top_pixels+count);
+            hd_below.assign(gl.hd.below_pixels,gl.hd.below_pixels+count);
+            gl.hd.top_pixels=hd_top.data(); gl.hd.below_pixels=hd_below.data();
+        }
+        gl.native_texture=nds_gpu3d_compute_output_texture();
+        gl.hires_texture=nds_gpu3d_compute_output_texture_hires();
+        gl.scale=nds_gpu3d_internal_scale();
+        }
+        std::array<int16_t,2048> samples{};
+        for (uint32_t frames; (frames=nds_spu_read_output(samples.data(),1024));) {
+            if (pcm.size()+frames*2u>65536u)
+                throw std::runtime_error("CPU frame PCM exceeds bounded publication");
+            pcm.insert(pcm.end(),samples.begin(),samples.begin()+frames*2u);
+        }
+        system_timestamp=scheduler_system_timestamp();
+        audio_epoch=nds_spu_presentation_epoch();
+        valid=true;
+    }
+};
+#endif
 
 PresentationTicks present_screens(FrontendPresentation& presentation,
                                   const uint32_t* top_pixels,
@@ -2775,16 +3006,158 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
                                   bool virtual_stylus_visible,
                                   float virtual_stylus_x,
                                   float virtual_stylus_y,
-                                  const char* savestate_notice) {
+                                  const char* savestate_notice
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+                                  ,const NdsComputePresentationFrame* owned = nullptr
+#endif
+                                  ) {
     PresentationTicks ticks{};
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    const auto* survivors=owned?owned->survivors:
+        nds_survivor_host_enabled()?nds_gpu2d_survivor_current():nullptr;
+    if(presentation.pip && presentation.gl_top && !survivors) {
+        // Before the first GPU publication, and immediately after a paused
+        // state load, the canonical saved CPU images are the current frame.
+        const auto p=nds_screen_placement(NdsScreenLayout::PictureInPicture,
+            presentation.screen_widths[0],presentation.screen_widths[1],presentation.pip_corner,presentation.pip_main);
+        std::vector<uint32_t> pixels(size_t(p.width)*p.height,0xFF000000u);
+        const uint32_t* sources[2]{top_pixels,bottom_pixels};const int widths[2]{top_width,bottom_width};
+        for(unsigned layer=0;layer<2;++layer) {
+            const unsigned screen=layer?p.main_screen^1u:p.main_screen;const auto& r=p.screens[screen];
+            if(!sources[screen])continue;
+            for(int y=0;y<r.h;++y)for(int x=0;x<r.w;++x) {
+                const int logical=x*presentation.screen_widths[screen]/r.w;
+                const int sx=logical-(presentation.screen_widths[screen]-widths[screen])/2;
+                const auto color=sx>=0&&sx<widths[screen]
+                    ? sources[screen][(y*192/r.h)*widths[screen]+sx] : 0xFF000000u;
+                auto& destination=pixels[(r.y+y)*p.width+r.x+x];
+                destination=nds_screen_blend_pixel(destination,color,nds_screen_opacity(p,screen));
+            }
+        }
+        NdsComputePresentationFrame flat{};NdsComputePresentTicks gl{};
+        const auto* shown=runtime_menu_overlay(runtime_ui,pixels.data(),p.width,p.height);
+        ticks.ok=nds_compute_host_present_top(shown,uint16_t(p.width),nullptr,&gl,presentation.antialiasing,&flat);
+        ticks.upload=gl.upload;ticks.draw=gl.draw;ticks.swap=gl.swap;
+        return ticks;
+    }
+    if(presentation.pip && presentation.gl_top && survivors) {
+        const auto placement=nds_screen_placement(NdsScreenLayout::PictureInPicture,
+            survivors->widths[0],survivors->widths[1],presentation.pip_corner,presentation.pip_main);
+        std::vector<uint32_t> black[2],white[2];
+        const bool menu=runtime_ui&&(recomp_runtime_ui_is_open(runtime_ui)||recomp_runtime_ui_toast_visible(runtime_ui));
+        for(unsigned screen=0;screen<2;++screen) {
+            const unsigned w=survivors->widths[screen];
+            const bool pointer=screen==1 && virtual_stylus_visible;
+            const bool notice=screen==placement.main_screen && savestate_notice && *savestate_notice;
+            if(!(menu&&screen==placement.main_screen)&&!pointer&&!notice)continue;
+            black[screen].assign(w*192,0xFF000000u);white[screen].assign(w*192,0xFFFFFFFFu);
+            for(auto* pixels:{black[screen].data(),white[screen].data()}) {
+                if(menu&&screen==placement.main_screen)
+                    recomp_runtime_ui_render_argb8888(runtime_ui,pixels,w,192,w*4);
+                const auto put=[&](int x,int y,uint32_t color){if(x>=0&&x<int(w)&&y>=0&&y<192)pixels[y*w+x]=color;};
+                if(pointer) {
+                    const int x=int(w-256)/2+int(std::lround(virtual_stylus_x)),y=int(std::lround(virtual_stylus_y));
+                    for(int d=-5;d<=5;++d)if(d<=-2||d>=2){put(x+d,y,0xFFFFFF00u);put(x,y+d,0xFFFFFF00u);}
+                }
+                if(notice) {
+                    for(int y=144;y<188;++y)for(int x=5;x<std::min<int>(w-5,251);++x)put(x,y,0xFF0A0A0Au);
+                    int row=0,col=0;
+                    for(const char* c=savestate_notice;*c&&row<5;++c) {
+                        if(*c=='\n'||col==40){++row;col=0;if(*c=='\n')continue;if(row==5)break;}
+                        const char* glyph=notice_glyph(*c);
+                        for(int gy=0;gy<7;++gy)for(int gx=0;gx<5;++gx)
+                            if(glyph[gy*5+gx]=='1')put(8+col*6+gx,147+row*8+gy,0xFFFFFFFFu);
+                        ++col;
+                    }
+                }
+            }
+        }
+        const uint32_t* b[2]{black[0].empty()?nullptr:black[0].data(),black[1].empty()?nullptr:black[1].data()};
+        const uint32_t* w[2]{white[0].empty()?nullptr:white[0].data(),white[1].empty()?nullptr:white[1].data()};
+        NdsComputePresentTicks gl{};
+        ticks.ok=nds_survivor_host_present_layout(presentation.windows[0],survivors,placement,b,w,presentation.antialiasing,&gl);
+        ticks.upload+=gl.upload;ticks.draw+=gl.draw;ticks.swap+=gl.swap;
+        return ticks;
+    }
+    if(presentation.gl_top&&nds_survivor_host_enabled()&&survivors) {
+        const bool menu=runtime_ui&&(recomp_runtime_ui_is_open(runtime_ui)||
+                                    recomp_runtime_ui_toast_visible(runtime_ui));
+        auto overlay=[&](unsigned screen,std::vector<uint32_t>& black,std::vector<uint32_t>& white) {
+            if(!menu)return;
+            const unsigned w=survivors->widths[screen];
+            black.assign(w*192,0xFF000000u);white.assign(w*192,0xFFFFFFFFu);
+            for(auto* pixels:{black.data(),white.data()})
+                recomp_runtime_ui_render_argb8888(runtime_ui,pixels,w,192,w*4);
+        };
+        std::vector<uint32_t> black,white;
+        overlay(0,black,white);
+        NdsComputePresentTicks top{};
+        if(!nds_survivor_host_present_top(presentation.windows[0],survivors,
+            black.empty()?nullptr:black.data(),white.empty()?nullptr:white.data(),
+            presentation.antialiasing,&top)){ticks.ok=false;return ticks;}
+        ticks.upload+=top.upload;ticks.draw+=top.draw;ticks.swap+=top.swap;
+
+        auto* renderer=presentation.renderers[1];
+        const unsigned w=survivors->widths[1];
+        const SDL_Rect destination{0,0,int(w),192};
+        const CanvasView view=canvas_view(presentation,1);
+        SDL_Texture* gpu_bottom=nullptr;
+        if(survivors->needs_gpu[1]&&!survivors->capture) {
+            // Render the GPU image at the exact presented size of its LCD.
+            const auto shown=nds_canvas_rect_to_device(view.layout,view.canvas,{0,0,int(w),192});
+            const int vw=shown.w,vh=shown.h;
+            black.clear();white.clear();overlay(1,black,white);
+            NdsComputePresentTicks bottom{};
+            gpu_bottom=nds_survivor_host_present_bottom(survivors,vw,vh,
+                black.empty()?nullptr:black.data(),white.empty()?nullptr:white.data(),
+                presentation.antialiasing,&bottom);
+            if(!gpu_bottom){ticks.ok=false;return ticks;}
+            ticks.upload+=bottom.upload;ticks.draw+=bottom.draw;ticks.swap+=bottom.swap;
+        } else {
+            // The legacy SDL image remains native 2D data. A wider logical
+            // LCD centers it without invoking the 3D image observer.
+            std::vector<uint32_t> centered;
+            const uint32_t* pixels=survivors->native_base[1];
+            if(w!=256) {
+                centered.assign(w*192,0xFF000000u);
+                for(unsigned y=0;y<192;++y)
+                    std::copy_n(pixels+y*256,256,centered.data()+y*w+(w-256)/2);
+                pixels=centered.data();
+            }
+            pixels=runtime_menu_overlay(runtime_ui,pixels,w,192);
+            const auto start=SDL_GetPerformanceCounter();
+            SDL_UpdateTexture(presentation.textures[1],nullptr,pixels,w*4);
+            ticks.upload+=SDL_GetPerformanceCounter()-start;
+        }
+        auto start=SDL_GetPerformanceCounter();
+        SDL_SetRenderDrawColor(renderer,20,20,20,255);SDL_RenderClear(renderer);
+        if(gpu_bottom)render_texture(view,gpu_bottom,destination);
+        else render_screen(presentation,view,1,destination);
+        if(virtual_stylus_visible) {
+            const SDL_Rect touch{int(w-256)/2,0,256,192};
+            draw_virtual_stylus(view,touch,virtual_stylus_x,virtual_stylus_y);
+        }
+        draw_savestate_notice(view,destination,savestate_notice);
+        ticks.draw+=SDL_GetPerformanceCounter()-start;
+        start=SDL_GetPerformanceCounter();review_present_renderer(renderer,1);
+        ticks.swap+=SDL_GetPerformanceCounter()-start;
+        return ticks;
+    }
+#endif
     if (presentation.gl_top) {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
         NdsGpu2dDirectFrame direct_frame{};
-        const bool direct = nds_gpu2d_direct_frame(&direct_frame);
+        const bool latency = nds_frontend_latency::enabled.load(std::memory_order_relaxed);
+        const auto pool_begin = latency ? SDL_GetPerformanceCounter() : 0;
+        const bool direct = owned ? (direct_frame=owned->direct,owned->has_direct)
+                                  : nds_gpu2d_direct_frame(&direct_frame);
+        if (latency) ticks.pool_wait = SDL_GetPerformanceCounter() - pool_begin;
         NdsComputePresentTicks gl_ticks{};
+        gl_ticks.diagnostic = latency;
         if (!nds_compute_host_present_top(
                 top_pixels, static_cast<uint16_t>(top_width),
-                direct ? &direct_frame : nullptr, &gl_ticks)) {
+                direct ? &direct_frame : nullptr, &gl_ticks,
+                presentation.antialiasing,owned)) {
             std::fprintf(stderr, "[gpu3d] direct top presentation failed\n");
             ticks.ok = false;
             return ticks;
@@ -2792,8 +3165,12 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         ticks.upload += gl_ticks.upload;
         ticks.draw += gl_ticks.draw;
         ticks.swap += gl_ticks.swap;
+        ticks.gl_setup = gl_ticks.setup;
+        ticks.gl_error = gl_ticks.error;
+        const auto overlay_begin = latency ? SDL_GetPerformanceCounter() : 0;
         bottom_pixels = runtime_menu_overlay(
             runtime_ui, bottom_pixels, bottom_width, kScreenHeight);
+        if (latency) ticks.overlay = SDL_GetPerformanceCounter() - overlay_begin;
         uint64_t start = SDL_GetPerformanceCounter();
         SDL_UpdateTexture(presentation.textures[1], nullptr, bottom_pixels,
                           bottom_width * sizeof(uint32_t));
@@ -2802,27 +3179,32 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
             0, 0, presentation.screen_widths[1], kScreenHeight};
         SDL_Renderer* renderer = presentation.renderers[1];
         start = SDL_GetPerformanceCounter();
-        apply_logical_transform(renderer, presentation.logical_sizes[1][0],
-                                presentation.logical_sizes[1][1]);
+        const CanvasView view = canvas_view(presentation, 1);
         SDL_SetRenderDrawColor(renderer, 20, 20, 20, 255);
         SDL_RenderClear(renderer);
-        render_screen(presentation, 1, screen_rect);
+        render_screen(presentation, view, 1, screen_rect);
         if (virtual_stylus_visible)
-            draw_virtual_stylus(renderer, screen_rect,
+            draw_virtual_stylus(view, screen_rect,
                                 virtual_stylus_x, virtual_stylus_y);
-        draw_savestate_notice(renderer, screen_rect, savestate_notice);
+        draw_savestate_notice(view, screen_rect, savestate_notice);
         ticks.draw += SDL_GetPerformanceCounter() - start;
         start = SDL_GetPerformanceCounter();
-        SDL_RenderPresent(renderer);
+        review_present_renderer(renderer,1);
         ticks.swap += SDL_GetPerformanceCounter() - start;
 #endif
         return ticks;
     }
-    const bool menu_in_top = !presentation.book && runtime_ui &&
-                             recomp_runtime_ui_is_open(runtime_ui);
-    if (!presentation.book)
-        top_pixels = runtime_menu_overlay(
-            runtime_ui, top_pixels, top_width, kScreenHeight);
+    // The menu is drawn into one screen's native pixels (a book layout draws
+    // it upright over both screens instead).
+    const int menu_screen =
+        presentation.book || !runtime_ui || !recomp_runtime_ui_is_open(runtime_ui)
+            ? -1
+        : presentation.pip && presentation.pip_main == NdsPipMainScreen::Bottom
+            ? 1 : 0;
+    if (menu_screen == 1)
+        bottom_pixels = runtime_menu_overlay(runtime_ui, bottom_pixels, bottom_width, kScreenHeight);
+    else if (menu_screen == 0)
+        top_pixels = runtime_menu_overlay(runtime_ui, top_pixels, top_width, kScreenHeight);
     uint64_t start = SDL_GetPerformanceCounter();
     SDL_UpdateTexture(presentation.textures[0], nullptr, top_pixels,
                       top_width * sizeof(uint32_t));
@@ -2836,7 +3218,7 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         const uint32_t* hd = nullptr;
         uint16_t hd_width = 0;
         uint16_t hd_height = 0;
-        if ((screen == 0 && menu_in_top) ||
+        if (screen == menu_screen ||
             presentation.screen_widths[screen] != kScreenWidth ||
             !nds_gpu2d_hd_capture_image(screen, &hd, &hd_width, &hd_height))
             continue;
@@ -2866,65 +3248,67 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
     if (!presentation.separate) {
         SDL_Renderer* renderer = presentation.renderers[0];
         start = SDL_GetPerformanceCounter();
-        // The canvas the layouts below draw on (logical pixels).
-        const int canvas_w = presentation.logical_sizes[0][0];
-        const int canvas_h = presentation.logical_sizes[0][1];
         // A title plugin may draw the whole window (not while the settings
         // menu is open: the menu keeps the frontend's own layout).
-        const bool menu_open = runtime_ui && recomp_runtime_ui_is_open(runtime_ui);
         const double screen_degrees =
             presentation.book
                 ? nds_book_rotation_degrees(presentation.book_left_handed)
                 : 0.0;
+        const bool menu_open = runtime_ui && recomp_runtime_ui_is_open(runtime_ui);
         const bool plugin_drew =
-            !menu_open && present_through_plugin(presentation, renderer,
-                                                 canvas_w, canvas_h,
-                                                 screen_degrees);
+            !menu_open &&
+            present_through_plugin(presentation, renderer, screen_degrees);
+        const CanvasView view = canvas_view(presentation, 0);
         if (!plugin_drew) {
-            apply_logical_transform(renderer, canvas_w, canvas_h);
-            SDL_SetRenderDrawColor(renderer, 20, 20, 20, 255);
+            const uint8_t shade = presentation.gap ? 0 : 20;  // the gap is black
+            SDL_SetRenderDrawColor(renderer, shade, shade, shade, 255);
             SDL_RenderClear(renderer);
         }
         if (plugin_drew) {
+            // The notice in the window's own pixels.
+            CanvasView window_view = view;
             int output_w = 0, output_h = 0;
             render_output_size(renderer, &output_w, &output_h);
-            draw_savestate_notice(renderer, SDL_Rect{0, 0, output_w, output_h},
+            window_view.canvas = {output_w, output_h, NdsCanvasFit::Adaptive};
+            window_view.layout =
+                nds_canvas_layout(window_view.canvas, output_w, output_h);
+            draw_savestate_notice(window_view, SDL_Rect{0, 0, output_w, output_h},
                                   savestate_notice);
         } else if (presentation.book) {
-            const double degrees =
-                nds_book_rotation_degrees(presentation.book_left_handed);
-            render_screen(presentation, 0, book_destination(presentation, 0),
-                          degrees);
-            render_screen(presentation, 1, book_destination(presentation, 1),
-                          degrees);
+            render_screen(presentation, view, 0,
+                          book_destination(presentation, 0), 255, screen_degrees);
+            render_screen(presentation, view, 1,
+                          book_destination(presentation, 1), 255, screen_degrees);
             if (virtual_stylus_visible)
-                draw_book_virtual_stylus(renderer, presentation,
+                draw_book_virtual_stylus(view, presentation,
                                          virtual_stylus_x, virtual_stylus_y);
             // Host text (notice, menu) stays upright across the canvas.
             draw_savestate_notice(
-                renderer,
+                view,
                 SDL_Rect{0, 0, 2 * kBookAreaWidth, presentation.canvas_width},
                 savestate_notice);
-            draw_book_menu(presentation, runtime_ui);
+            draw_book_menu(presentation, view, runtime_ui);
         } else {
-            const SDL_Rect top_rect{
-                (presentation.canvas_width -
-                 presentation.screen_widths[0]) / 2,
-                0, presentation.screen_widths[0], kScreenHeight};
-            const SDL_Rect bottom_rect{
-                (presentation.canvas_width -
-                 presentation.screen_widths[1]) / 2,
-                kScreenHeight, presentation.screen_widths[1], kScreenHeight};
-            render_screen(presentation, 0, top_rect);
-            render_screen(presentation, 1, bottom_rect);
-            if (virtual_stylus_visible)
-                draw_virtual_stylus(renderer, bottom_rect,
-                                    virtual_stylus_x, virtual_stylus_y);
-            draw_savestate_notice(renderer, bottom_rect, savestate_notice);
+            const auto placement=nds_screen_placement(presentation.pip?NdsScreenLayout::PictureInPicture:NdsScreenLayout::Stacked,
+                presentation.screen_widths[0],presentation.screen_widths[1],presentation.pip_corner,presentation.pip_main,presentation.gap);
+            const auto& a=placement.screens[0];const auto& b=placement.screens[1];
+            const SDL_Rect top_rect{a.x,a.y,a.w,a.h},bottom_rect{b.x,b.y,b.w,b.h};
+            const auto pointer=[&] {
+                if(!virtual_stylus_visible)return;
+                const auto r=nds_bottom_touch_rect(placement,presentation.screen_widths[1]);
+                const SDL_Rect touch{r.x,r.y,r.w,r.h};
+                draw_virtual_stylus(view,touch,virtual_stylus_x,virtual_stylus_y);
+            };
+            render_screen(presentation,view,int(placement.main_screen),placement.main_screen?bottom_rect:top_rect);
+            if(placement.main_screen==1)pointer();
+            render_screen(presentation,view,int(placement.main_screen^1u),placement.main_screen?top_rect:bottom_rect,
+                nds_screen_opacity(placement,placement.main_screen^1u));
+            if(placement.main_screen==0)pointer();
+            draw_savestate_notice(view, presentation.pip?(placement.main_screen?bottom_rect:top_rect):bottom_rect, savestate_notice);
         }
         ticks.draw += SDL_GetPerformanceCounter() - start;
         start = SDL_GetPerformanceCounter();
-        SDL_RenderPresent(renderer);
+        review_present_renderer(renderer,0);
         ticks.swap += SDL_GetPerformanceCounter() - start;
         return ticks;
     }
@@ -2934,20 +3318,18 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
             0, 0, presentation.screen_widths[screen], kScreenHeight};
         SDL_Renderer* renderer = presentation.renderers[screen];
         start = SDL_GetPerformanceCounter();
-        apply_logical_transform(renderer,
-                                presentation.logical_sizes[screen][0],
-                                presentation.logical_sizes[screen][1]);
+        const CanvasView view = canvas_view(presentation, screen);
         SDL_SetRenderDrawColor(renderer, 20, 20, 20, 255);
         SDL_RenderClear(renderer);
-        render_screen(presentation, screen, screen_rect);
+        render_screen(presentation, view, screen, screen_rect);
         if (screen == 1 && virtual_stylus_visible)
-            draw_virtual_stylus(renderer, screen_rect,
+            draw_virtual_stylus(view, screen_rect,
                                 virtual_stylus_x, virtual_stylus_y);
         if (screen == 1)
-            draw_savestate_notice(renderer, screen_rect, savestate_notice);
+            draw_savestate_notice(view, screen_rect, savestate_notice);
         ticks.draw += SDL_GetPerformanceCounter() - start;
         start = SDL_GetPerformanceCounter();
-        SDL_RenderPresent(renderer);
+        review_present_renderer(renderer,unsigned(screen));
         ticks.swap += SDL_GetPerformanceCounter() - start;
     }
     return ticks;
@@ -2956,13 +3338,36 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
 } // namespace
 
 int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
+    g_frontend_thread = std::this_thread::get_id();
     NdsFrontendOptions options = initial_options;
+    if (nds_frontend_owner_review_enabled()) options.start_paused = true;
+    NdsSharedInputEvents input_events;
     SDL_SetMainReady();
     // SDL_INIT_TIMER matters on Windows: it raises the OS timer resolution
     // to 1 ms (SDL_HINT_TIMER_RESOLUTION default). Without it SDL_Delay(1)
     // sleeps a full ~15.6 ms scheduler quantum, so the audio-queue throttle
     // overshoots every frame, pinning the loop at ~57 FPS and cyclically
     // starving the audio queue (the audible boot crackle).
+    if (options.capture.enabled) {
+        // No window, no audio device, no GL: SDL's dummy drivers and the
+        // software renderer; the composed canvas is written by NdsCapture.
+#if defined(_WIN32)
+        _putenv_s("SDL_VIDEODRIVER", "dummy");
+        _putenv_s("SDL_AUDIODRIVER", "dummy");
+        _putenv_s("NDS_SDL_RENDER_DRIVER", "software");
+#else
+        setenv("SDL_VIDEODRIVER", "dummy", 1);
+        setenv("SDL_AUDIODRIVER", "dummy", 1);
+        setenv("NDS_SDL_RENDER_DRIVER", "software", 1);
+#endif
+        g_capture.opt = options.capture;
+        try {
+            g_capture.open(kAudioFrequency);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "capture: %s\n", error.what());
+            return 2;
+        }
+    }
     if (!sdl_init_frontend()) {
         std::fprintf(stderr, "[sdl] init failed: %s\n", SDL_GetError());
         return 1;
@@ -2979,42 +3384,52 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     }
 #endif
     FrontendPresentation presentation{};
-    if (!create_presentation(options, presentation)) {
+    if (!create_presentation(options, presentation, !g_capture.opt.enabled)) {
         SDL_Quit();
         return 1;
     }
     // Pointer geometry of the current layout; recomputed when the runtime
-    // menu rebuilds the presentation in another layout.
-    int bottom_logical_width = 0;
+    // menu rebuilds the presentation in another layout or changes the gap.
     int bottom_content_left = 0;
     int top_content_left = 0;
+    NdsScreenPlacement touch_placement{};
+    NdsScreenRect bottom_touch_rect{};
     // Shared-window click routing: the rendered top screen and the native
     // 256-wide touch area (in a book layout, their turned areas).
     NdsLogicalRect stacked_top_screen{};
     NdsLogicalRect stacked_bottom_touch{};
     TouchMapping touch_mapping{};
     auto refresh_layout_geometry = [&]() {
-        bottom_logical_width = presentation.separate
+        const int bottom_logical_width = presentation.separate
             ? presentation.screen_widths[1]
             : presentation.canvas_width;
         bottom_content_left = (bottom_logical_width - kScreenWidth) / 2;
         top_content_left = presentation.separate
             ? 0
             : (presentation.canvas_width - presentation.screen_widths[0]) / 2;
-        stacked_top_screen = presentation.book
-            ? nds_book_screen_area(presentation.book_left_handed, 0,
-                                   presentation.screen_widths[0],
-                                   presentation.canvas_width)
-            : NdsLogicalRect{top_content_left, 0,
-                             presentation.screen_widths[0], kScreenHeight};
-        stacked_bottom_touch = presentation.book
-            ? nds_book_screen_area(presentation.book_left_handed, 1,
-                                   kScreenWidth, presentation.canvas_width)
-            : NdsLogicalRect{bottom_content_left, kScreenHeight, kScreenWidth,
-                             kScreenHeight};
-        touch_mapping = TouchMapping{
-            options.screen_layout, bottom_logical_width,
-            presentation.canvas_width, presentation.screen_widths[1]};
+        touch_placement = nds_screen_placement(options.screen_layout,
+            presentation.separate ? bottom_logical_width
+                                  : presentation.screen_widths[0],
+            presentation.screen_widths[1], presentation.pip_corner,
+            presentation.pip_main, presentation.gap);
+        bottom_touch_rect =
+            nds_bottom_touch_rect(touch_placement, presentation.screen_widths[1]);
+        if (presentation.book) {
+            stacked_top_screen = nds_book_screen_area(
+                presentation.book_left_handed, 0,
+                presentation.screen_widths[0], presentation.canvas_width);
+            stacked_bottom_touch = nds_book_screen_area(
+                presentation.book_left_handed, 1, kScreenWidth,
+                presentation.canvas_width);
+        } else {
+            const auto& top = touch_placement.screens[0];
+            stacked_top_screen = {top.x, top.y, top.w, top.h};
+            stacked_bottom_touch = {bottom_touch_rect.x, bottom_touch_rect.y,
+                                    bottom_touch_rect.w, bottom_touch_rect.h};
+        }
+        touch_mapping = TouchMapping{options.screen_layout, touch_placement,
+                                     presentation.canvas_width,
+                                     presentation.screen_widths[1]};
     };
     refresh_layout_geometry();
     // Relative stylus input (mouse deltas, stick) arrives along the window's
@@ -3055,10 +3470,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     // the same native surface every faithful consumer reads, so a run without
     // the GPU presenter is a valid way to prove that invariance holds. Only
     // the visible benefit needs gl_top, so that is what the notice says.
-    const uint8_t initial_internal_resolution =
-        options.perf_governor_mode == NdsPerfGovernorMode::ForceStage2
-            ? 1u
-            : options.internal_resolution;
+    const uint8_t initial_internal_resolution = options.internal_resolution;
     if (!nds_gpu3d_set_internal_scale(initial_internal_resolution)) {
         std::fprintf(stderr,
                      "[sdl] internal resolution %ux is unavailable\n",
@@ -3101,8 +3513,33 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             return 1;
         }
     }
+    if(presentation.gl_top&&nds_survivor_host_requested()&&nds_compute_host_active()) {
+        nds_gpu2d_set_survivor_widths(
+            presentation.screen_widths[0],presentation.screen_widths[1]);
+        if(!nds_survivor_host_start(presentation.renderers[1])) {
+            std::fprintf(stderr,"[gpu3d] CPU survivor presentation unavailable; using existing renderer\n");
+            if(presentation.pip) {
+                nds_compute_host_stop();
+                destroy_presentation(presentation); presentation={};
+                if(!create_presentation(options,presentation,false) || !nds_compute_host_start(nullptr)) {
+                    destroy_presentation(presentation); SDL_Quit(); return 1;
+                }
+            }
+        }
+    }
     nds_gpu2d_set_direct_present(
-        nds_compute_host_has_visible_context());
+        nds_compute_host_has_visible_context()&&!nds_survivor_host_enabled());
+    const char* window_direct = std::getenv("NDS_COMPUTE_WINDOW_DIRECT");
+    bool qualified_hd_windows = false;
+#if defined(NDS_MKDS_PERFORMANCE) && !defined(NDS_MPH_PERFORMANCE)
+    // Only the MKDS-only enhanced package has qualified the HD window path.
+    // Other title/profile bundles retain the existing 1x probe admission.
+    qualified_hd_windows = nds_performance_execution();
+#endif
+    const bool window_requested = window_direct ?
+        std::strcmp(window_direct, "1") == 0 : qualified_hd_windows;
+    nds_gpu2d_set_direct_windows(window_requested &&
+        (qualified_hd_windows || options.internal_resolution == 1u));
     // Only where a hi-res 3D surface exists to rebuild captures from.
     nds_gpu2d_set_hd_capture(nds_gpu3d_compute_output_texture_hires() != 0u);
 #else
@@ -3112,21 +3549,6 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             "automatic fallback to threaded soft\n");
     }
 #endif
-
-    NdsPerfGovernorState perf_governor{};
-    nds_perf_governor_init(&perf_governor,
-                           options.perf_governor_mode);
-    // Governor off is byte-identical to the pre-governor frontend: the scale,
-    // the HD emit flag and the readback latency were all already established
-    // above from the options, so there is nothing to apply and no new way to
-    // fail at startup.
-    if (options.perf_governor_mode != NdsPerfGovernorMode::Off &&
-        !apply_performance_governor_stage(
-            options, presentation, perf_governor.stage)) {
-        destroy_presentation(presentation);
-        SDL_Quit();
-        return 1;
-    }
 
     // "Frame interpolation (experimental)" — docs/frame_interpolation.md.
     // Resolved here, after the compute-renderer fallback above, because that
@@ -3183,7 +3605,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         }
     }
 
+    const bool latency_trace = nds_frontend_latency::begin();
     AudioQueue audio_queue{};
+    if (const char* mute = std::getenv("NDS_FRONTEND_AUDIO_MUTE"))
+        audio_queue.output_muted = std::strcmp(mute, "1") == 0;
     SDL_AudioSpec want{};
     // The mixer runs once per 1024 DS system cycles. Request its integer host
     // rate directly; the sub-sample remainder is absorbed by the bounded queue
@@ -3196,9 +3621,15 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     want.callback = audio_callback;
     want.userdata = &audio_queue;
 #endif
-    NdsAudioDevice audio = open_audio_device(audio_queue, want);
-    if (!audio)
-        std::fprintf(stderr, "[sdl] audio unavailable: %s\n", SDL_GetError());
+    NdsAudioDevice audio{};
+    if (!g_capture.opt.enabled) {
+        audio = open_audio_device(audio_queue, want);
+        if (!audio)
+            std::fprintf(stderr, "[sdl] audio unavailable: %s\n", SDL_GetError());
+        else
+            std::fprintf(stderr, "[sdl] audio driver: %s, output muted: %s\n",
+                SDL_GetCurrentAudioDriver(), audio_queue.output_muted ? "yes" : "no");
+    }
     HostMic host_mic;
     if (options.host_microphone) {
         if (open_host_mic(host_mic))
@@ -3210,11 +3641,14 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
 
     std::fprintf(stderr,
         "[sdl] controls: gamepad=Player 1 | bottom mouse=touch | "
-        "arrows=D-pad | Z=A X=B | A=Y S=X | Q=L W=R | "
-        "Enter=Start Backspace=Select | hold End=close the lid | "
-        "hold M=blow into the mic | "
-        "Esc=settings%s\n",
+        "hold End=close the lid | hold M=blow into the mic | Esc=settings%s\n",
         options.tab_turbo ? " | hold Tab=turbo" : "");
+    std::fputs("[sdl] keyboard:", stderr);
+    for (size_t row = 0; row < options.keyboard_bindings.size(); ++row)
+        std::fprintf(stderr, " %s=%s", kNdsButtonNames[row],
+            options.keyboard_bindings[row] ? SDL_GetScancodeName(
+                static_cast<SDL_Scancode>(options.keyboard_bindings[row])) : "None");
+    std::fputc('\n', stderr);
     if (options.relative_mouse_touch) {
         std::fprintf(stderr,
             "[sdl] relative mouse: click game screen to capture; "
@@ -3325,7 +3759,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     RuntimeMenuState runtime_menu_state{&options, &running};
     // Indexed by NdsScreenLayout.
     static const char* const runtime_layout_choices[] = {
-        "Stacked", "Separate windows", "Book", "Book (left-handed)"};
+        "Stacked", "Separate windows", "Picture in picture", "Book",
+        "Book (left-handed)"};
     static const char* const runtime_texture_filter_choices[] = {
         "Original", "Smooth"};
     static const char* const runtime_off_on_choices[] = {"Off", "On"};
@@ -3334,7 +3769,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     static const RecompRuntimeUiItem runtime_menu_items[] = {
         {kRuntimeScreenLayoutKey, "Display", "Screen layout",
          "Book turns screens for sideways play.",
-         RECOMP_RUNTIME_UI_CHOICE, 0, 3, 1, runtime_layout_choices, 4,
+         RECOMP_RUNTIME_UI_CHOICE, 0, 4, 1, runtime_layout_choices, 5,
          nullptr},
         {kRuntimeTextureFilterKey, "Display", "Textures",
          "Original keeps the DS texels sharp; Smooth filters them (xBR).",
@@ -3349,9 +3784,17 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
          "or larger than their texels.",
          RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, runtime_texture_sampling_choices,
          2, nullptr},
+#if !defined(NDS_PLATFORM_EXTENSION)
         {kRuntimeMouseSensitivityKey, "Input", "Mouse sensitivity",
          "Relative-mouse stylus and aim speed.",
          RECOMP_RUNTIME_UI_INT, 10, 400, 1, nullptr, 0, nullptr},
+#endif
+        {kRuntimeScreenGapKey, "Display", "Gap between screens",
+         "Black space for the hinge.",
+         RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr},
+        {kRuntimeScreenGapSizeKey, "Display", "Gap size",
+         "Lines, 1 to 192. The console's: 88.",
+         RECOMP_RUNTIME_UI_INT, nds_screen_gap_size(0), nds_screen_gap_size(1000), 1, nullptr, 0, nullptr},
         {kRuntimeResumeKey, "System", "Resume game",
          "Close settings and return to the game.",
          RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, nullptr, 0, nullptr},
@@ -3360,8 +3803,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
          RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, nullptr, 0, nullptr},
     };
     RecompRuntimeUiConfig runtime_menu_config{};
+#if defined(NDS_PLATFORM_EXTENSION)
+    runtime_menu_config.title = "Settings";
+#else
     runtime_menu_config.title = options.game_title.empty()
         ? "Nintendo DS" : options.game_title.c_str();
+#endif
     runtime_menu_config.subtitle = "Runtime Settings";
     runtime_menu_config.items = runtime_menu_items;
     runtime_menu_config.item_count =
@@ -3673,6 +4120,23 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     uint64_t fps_frames = 0;
     uint64_t fps_start = SDL_GetPerformanceCounter();
     const uint64_t frequency = SDL_GetPerformanceFrequency();
+    // Host cadence wherever no audio queue paces the loop: paused re-presents
+    // and sessions without an audio device. One DS frame is
+    // kSystemCyclesPerFrame cycles of the system clock, kept as an exact ratio.
+    RetroFramePacer host_pacer{};
+    if (!retro_frame_pacer_init_ratio(&host_pacer, frequency,
+            static_cast<uint32_t>(kSystemCyclesPerFrame), kSystemClockHz))
+        std::fprintf(stderr, "[sdl] host frame pacer unavailable at %llu Hz\n",
+                     static_cast<unsigned long long>(frequency));
+    auto wait_host_frame = [&] {
+        const uint64_t deadline =
+            retro_frame_pacer_deadline(&host_pacer, SDL_GetPerformanceCounter());
+        for (uint64_t now = SDL_GetPerformanceCounter(); now < deadline;
+             now = SDL_GetPerformanceCounter()) {
+            const uint64_t ms = (deadline - now) * 1000u / frequency;
+            SDL_Delay(static_cast<uint32_t>(ms > 1u ? ms - 1u : 1u));
+        }
+    };
     const uint64_t soak_frames = environment_u64("NDS_FRONTEND_MAX_FRAMES");
     const bool print_stats = std::getenv("NDS_FRONTEND_STATS") != nullptr;
     const bool require_audio =
@@ -3765,7 +4229,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         if (runtime_menu_state.textures_changed) {
             runtime_menu_state.textures_changed = false;
             // A fresh 3D renderer builds a new texture cache with the new
-            // filter, factor and pack (a short hitch, like a governor step).
+            // filter, factor and pack (a short hitch).
             nds_frontend_apply_texture_options(options);
             if (!nds_gpu3d_rebuild_renderer())
                 std::fprintf(stderr, "[sdl] texture change failed\n");
@@ -3798,25 +4262,16 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     uint64_t phase_draw_ticks = 0;
     uint64_t phase_swap_ticks = 0;
     uint64_t phase_drain_ticks = 0;
-    uint64_t governor_last_underruns = 0;
-    NdsGpu3dProfile governor_gpu3d_profile{};
-    nds_gpu3d_profile(&governor_gpu3d_profile);
-    uint64_t governor_last_compute_map_ns =
-        governor_gpu3d_profile.compute_readback_ns;
+    NdsGpu3dProfile initial_gpu3d_profile{};
+    nds_gpu3d_profile(&initial_gpu3d_profile);
+    uint64_t last_compute_readback_ns =
+        initial_gpu3d_profile.compute_readback_ns;
     g_live_stats = {};
     g_live_stats.active = 1;
     g_live_stats.freq = frequency;
     g_black_band = {};
     g_input_debug = {};
     nds_diagnostics_start_performance_log(options);
-    nds_perf_governor_history_reset();
-    if (perf_governor.stage != 0u) {
-        nds_perf_governor_record_transition(
-            0, perf_governor.stage, NdsPerfGovernorReason::Initial, 0,
-            false, false);
-        nds_diagnostics_note_perf_governor_transition(
-            0, perf_governor.stage, "initial");
-    }
     auto publish_input_debug = [&]() {
         g_input_debug.active = 1;
         g_input_debug.mph_prime_controls_available =
@@ -3852,8 +4307,41 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         g_input_debug.bottom_window_id = presentation.window_ids[1];
         g_input_debug.bottom_content_left = bottom_content_left;
         g_input_debug.separate = presentation.separate ? 1 : 0;
+        g_input_debug.pip = presentation.pip ? 1 : 0;
+        g_input_debug.bottom_touch = bottom_touch_rect;
+        g_input_debug.bottom_canvas_width = presentation.canvases[1].width;
+        g_input_debug.bottom_canvas_height = presentation.canvases[1].height;
+        g_input_debug.bottom_canvas_integer =
+            presentation.canvases[1].fit == NdsCanvasFit::Integer ? 1 : 0;
     };
     publish_input_debug();
+    // The menu changes the gap. The window keeps the size of its picture unless
+    // the display is too low, and the scale it had for when the gap shrinks.
+    double gap_window_scale = 0;
+    int gap_window_height = 0;
+    auto set_screen_gap = [&](int gap) {
+        const int before = presentation.canvas_height;
+        presentation.gap = gap;
+        presentation.canvas_height = kScreenHeight * 2 + gap;
+        for (auto& canvas : presentation.canvases) canvas.height = presentation.canvas_height;
+        refresh_layout_geometry();
+        const auto flags = SDL_GetWindowFlags(presentation.windows[0]);
+        if (!(flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED))) {
+            int width = 0, height = 0;
+            SDL_GetWindowSize(presentation.windows[0], &width, &height);
+            if (height != gap_window_height) gap_window_scale = double(height) / before;
+            gap_window_height = static_cast<int>(std::lround(gap_window_scale * presentation.canvas_height));
+            SDL_Rect usable{};
+#if defined(NDS_HAVE_SDL3)
+            SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(presentation.windows[0]), &usable);
+#else
+            SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(presentation.windows[0]), &usable);
+#endif
+            if (usable.h > 80) gap_window_height = std::min(gap_window_height, std::max(height, usable.h - 80));
+            SDL_SetWindowSize(presentation.windows[0], width, gap_window_height);
+        }
+        publish_input_debug();
+    };
     uint64_t max_emu_ticks = 0;
     uint64_t max_emu_frame = 0;
     uint64_t slow_frames_32ms = 0;
@@ -3864,31 +4352,9 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     std::string savestate_notice;
     uint64_t savestate_notice_until = 0;
 
-    // After a savestate load (F-key slot or --load-state): the governor stage,
-    // caches and live input come back to the host.
+    // After a savestate load (F-key slot or --load-state): caches and
+    // live input come back to the host.
     auto after_state_load = [&]() {
-        // gpu3d_savestate_import() clears the readback-latency
-        // flag as part of installing a fresh renderer, so the
-        // live stage has to be re-established. Skipped once the
-        // governor is terminally disabled: the installed state
-        // is then whatever survived the failure.
-        if (!perf_governor.apply_failed &&
-            options.perf_governor_mode !=
-                NdsPerfGovernorMode::Off &&
-            !apply_performance_governor_stage(
-                options, presentation,
-                perf_governor.stage)) {
-            nds_perf_governor_mark_apply_failed(
-                &perf_governor);
-            nds_perf_governor_record_transition(
-                perf_governor.stage, perf_governor.stage,
-                NdsPerfGovernorReason::ApplyFailed,
-                shown_frames, perf_governor.stage2_held,
-                true);
-            nds_diagnostics_note_perf_governor_transition(
-                perf_governor.stage, perf_governor.stage,
-                "apply_failed");
-        }
         blend_cache.valid = false;
         // A load re-primes the machine, so it also opens a new
         // digest epoch: it is the only alignment point two
@@ -3924,7 +4390,138 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             after_state_load();
         }
     }
+    auto show_savestate_result = [&](const NdsSavestateSlotResult& result) {
+        savestate_notice = result.message;
+        savestate_notice_until = SDL_GetPerformanceCounter() + frequency * 4u;
+        std::fprintf(stderr, "[savestate] %s\n", result.message.c_str());
+        // A queued capture is not reported as a successfully committed save.
+        if (!result.pending) nds_diagnostics_note_savestate(
+            result.command.action == NdsSavestateSlotAction::Save ? "save" : "load",
+            result.command.slot, result.success);
+    };
+    auto finish_pending_save = [&](bool wait) {
+        if (wait) nds_savestate_wait_for_pending_save();
+        NdsSavestateSlotResult completed{};
+        if (nds_savestate_slot_poll_save(&completed)) show_savestate_result(completed);
+    };
+
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    // Captured producer data must outlive the handoff's exception-path drain.
+    std::array<OwnedPresentationFrame,2> owned_frames;
+    bool producer_priority_initialized=false;
+#endif
+    std::unique_ptr<NdsCpuRenderHandoff> cpu_handoff;
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    int completed_slot=-1;
+    uint64_t produced_jobs=0;
+    const char* handoff_setting=std::getenv("NDS_CPU_RENDER_HANDOFF");
+    const bool handoff_requested=handoff_setting && std::strcmp(handoff_setting,"1")==0;
+    bool handoff_title_supported=false;
+#if defined(NDS_MKDS_PERFORMANCE)
+    handoff_title_supported=options.savestate_rom_sha1=="691e00d9a5dd80b04f80cc7559503e8b06848785";
+#endif
+    const std::string backend=nds_gpu3d_compiled_accelerated_backend();
+    if (handoff_requested && handoff_title_supported && presentation.gl_top && backend=="compute" &&
+        !interpolation_active &&
+        !selftest_menu && !selftest_relative_mouse &&
+        !std::getenv("NDS_GUEST_JOB_PROFILE_OUTPUT")) {
+        nds_hostprof_unregister_current_thread();
+        nds_hostprof_register_current_thread(NDS_HOSTPROF_ROLE_RENDER);
+        cpu_handoff=std::make_unique<NdsCpuRenderHandoff>(SDL_GetPerformanceCounter,[] {
+            if (!nds_compute_host_make_current())
+                throw std::runtime_error("main GL context unavailable during native borrow");
+        });
+        std::fprintf(stderr,"[sdl] CPU/render handoff: elective MKDS profile; worker simulation+PCM, main SDL/GL; one completed-frame presentation/PCM latency\n");
+    } else if (handoff_requested) {
+        std::fprintf(stderr,"[sdl] CPU/render handoff unavailable for selected title/renderer/features; serial fallback\n");
+    }
+#endif
+    bool presented_virtual_stylus=false;
+    auto present_current = [&]() {
+        uint16_t widths[2] = {256,256};const uint32_t *pixels[2]{};
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+        const auto *survivors=nds_survivor_host_enabled()?nds_gpu2d_survivor_current():nullptr;
+        if(survivors){
+            for(unsigned screen=0;screen<2;++screen){widths[screen]=survivors->widths[screen];pixels[screen]=survivors->native_base[screen];}
+        }else
+#endif
+        {
+            for(unsigned screen=0;screen<2;++screen){
+                pixels[screen]=nds_gpu2d_framebuffer(screen);
+                if(options.adaptive_screens&(1u<<screen))pixels[screen]=nds_gpu2d_adaptive_framebuffer(screen,&widths[screen]);
+            }
+        }
+        return present_screens(presentation,pixels[0],widths[0],pixels[1],widths[1],runtime_ui,
+            presented_virtual_stylus,mph_virtual_x,mph_virtual_y,
+            savestate_notice.empty()?nullptr:savestate_notice.c_str()).ok;
+    };
+    g_frontend_paused = options.start_paused;
+#if NDS_STANDARD_REVIEW
+    auto review_capture=[&](const char *path,const char *view,char *error,size_t size){
+        struct CaptureScope {CaptureScope(){review_capture_requested=true;}~CaptureScope(){review_capture_requested=false;}} scope;
+        review_images[0]={};review_images[1]={};
+        // Re-present the joined current scene to observe SDL before swap. No
+        // guest execution, input injection or desktop capture occurs here.
+        if(!present_current()){std::snprintf(error,size,"Current scene could not be presented");return false;}
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+        if(presentation.gl_top){
+            std::vector<uint32_t> argb;auto &image=review_images[0];
+            if(!nds_compute_host_read_presented_window(argb,image.width,image.height)){
+                std::snprintf(error,size,"Presented GPU window could not be read");return false;
+            }
+            image.rgba.resize(argb.size()*4);
+            for(size_t i=0;i<argb.size();++i){
+                image.rgba[i*4]=uint8_t(argb[i]>>16);image.rgba[i*4+1]=uint8_t(argb[i]>>8);
+                image.rgba[i*4+2]=uint8_t(argb[i]);image.rgba[i*4+3]=255;
+            }
+        }
+#endif
+        if(!review_images[0].valid()||(presentation.separate&&!review_images[1].valid())){
+            std::snprintf(error,size,"Presented screen readback is unavailable");return false;
+        }
+        ReviewImage joined;const ReviewImage *image=&review_images[0];
+        if(!std::strcmp(view,"bottom"))image=&review_images[1];
+        else if(!std::strcmp(view,"presented")&&presentation.separate){
+            joined.width=std::max(review_images[0].width,review_images[1].width);
+            joined.height=review_images[0].height+review_images[1].height;
+            if(uint64_t(joined.width)*joined.height>16000000u){std::snprintf(error,size,"Joined picture is too large");return false;}
+            joined.rgba.assign(size_t(joined.width)*joined.height*4,0);
+            for(size_t i=3;i<joined.rgba.size();i+=4)joined.rgba[i]=255;
+            unsigned y=0;
+            for(const auto &screen:review_images){
+                unsigned x=(joined.width-screen.width)/2;
+                for(unsigned row=0;row<screen.height;++row)std::memcpy(joined.rgba.data()+(size_t(y+row)*joined.width+x)*4,
+                    screen.rgba.data()+size_t(row)*screen.width*4,size_t(screen.width)*4);
+                y+=screen.height;
+            }
+            image=&joined;
+        }
+        // Pictures hold the two screens as the machine made them, without the gap.
+        if(!presentation.separate&&presentation.gap){
+            auto &shown=review_images[0];const auto &canvas=presentation.canvases[0];
+            const auto r=nds_canvas_rect_to_device(nds_canvas_layout(canvas,int(shown.width),int(shown.height)),canvas,
+                {0,kScreenHeight,presentation.canvas_width,presentation.gap});
+            const size_t row=size_t(shown.width)*4;
+            shown.rgba.erase(shown.rgba.begin()+size_t(r.y)*row,shown.rgba.begin()+size_t(r.y+r.h)*row);
+            shown.height-=unsigned(r.h);
+        }
+        return recomp_review_write_png_rgba(path,image->width,image->height,image->rgba.data(),size_t(image->width)*4,error,size);
+    };
+    NdsStandardReview standard_review(g_frontend_paused,running,
+        {options.savestate_build_id,options.savestate_rom_sha1},[&]{
+            if(g_capture.opt.enabled)g_capture.finish(static_cast<long>(shown_frames));
+            g_capture.opt.enabled=false;options.capture.enabled=false;
+            clear_gameplay_input_for_runtime_menu();mouse_down=false;touch_release_pending=false;touch_frames_held=0;
+        },review_capture,[&]{return g_capture.opt.enabled;},presentation.separate);
+#endif
+    bool audio_review_paused = false;
     while (running) {
+        if (presentation.gap != options.gap_lines()) set_screen_gap(options.gap_lines());
+        finish_pending_save(false);
+        const uint64_t latency_loop = latency_trace ? SDL_GetPerformanceCounter() : 0;
+        const uint64_t latency_cycles_loop = latency_trace ? nds_frontend_latency::cycles() : 0;
+        const uint32_t latency_queue_begin = latency_trace ? audio_queue_count(audio, audio_queue) : 0;
+        const uint64_t latency_adaptive_before = phase_adaptive_ticks;
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
         if (!nds_compute_host_make_current()) {
             std::fprintf(stderr, "[gpu3d] lost compute GL context: %s\n",
@@ -3939,6 +4536,24 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // client is connected). See debug_server.h.
         publish_input_debug();
         debug_pump();
+#if NDS_STANDARD_REVIEW
+        standard_review.poll();
+#endif
+        if (g_frontend_paused != audio_review_paused) {
+            // Every previous producer was joined before this safe point.
+            // Drop wall-clock audio backlog, then resume through the ordinary
+            // short prebuffer rather than playing catch-up after a long pause.
+            pause_audio(audio, true);
+            clear_audio_queue(audio, audio_queue);
+            audio_queue.started.store(false, std::memory_order_relaxed);
+            audio_started = false;
+            audio_start_threshold = kAudioQueueFrames;
+            audio_pace_floor = kAudioQueueFrames;
+            audio_review_paused = g_frontend_paused;
+            fps_frames = 0;
+            fps_start = SDL_GetPerformanceCounter();
+            g_pacing_previous_counter = 0;
+        }
         const uint64_t current_audio_epoch = nds_spu_presentation_epoch();
         if (current_audio_epoch != audio_presentation_epoch) {
             // A state load abandoned the samples already buffered in SDL.
@@ -3980,7 +4595,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 injected.button.x =
                     (bottom_content_left + 127) * kWindowScale;
                 injected.button.y = (presentation.separate
-                    ? 180 : 192 + 180) * kWindowScale;
+                    ? 180 : kScreenHeight + presentation.gap + 180) * kWindowScale;
                 selftest_event_error |= !sdl_push_event(injected);
                 selftest_touch_down = true;
             } else if (selftest_touch_down && !selftest_touch_up &&
@@ -3993,7 +4608,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 injected.button.x =
                     (bottom_content_left + 127) * kWindowScale;
                 injected.button.y = (presentation.separate
-                    ? 180 : 192 + 180) * kWindowScale;
+                    ? 180 : kScreenHeight + presentation.gap + 180) * kWindowScale;
                 selftest_event_error |= !sdl_push_event(injected);
                 selftest_touch_up = true;
             }
@@ -4024,7 +4639,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     : (bottom_content_left + 127) * kWindowScale;
                 injected.button.y = presentation.separate
                     ? 96 * kWindowScale
-                    : (kScreenHeight + 96) * kWindowScale;
+                    : (kScreenHeight + presentation.gap + 96) * kWindowScale;
                 relative_mouse_selftest_error |= !sdl_push_event(injected);
                 relative_mouse_selftest_stage = 1;
             } else if (relative_mouse_selftest_stage == 1 &&
@@ -4046,7 +4661,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     injected.button.x =
                         (bottom_content_left + 127) * kWindowScale;
                     injected.button.y =
-                        (kScreenHeight + 96) * kWindowScale;
+                        (kScreenHeight + presentation.gap + 96) * kWindowScale;
                     relative_mouse_selftest_stage = 2;
                 }
                 relative_mouse_selftest_error |= !sdl_push_event(injected);
@@ -4135,14 +4750,27 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         }
         SDL_Event event{};
         while (SDL_PollEvent(&event)) {
+#if defined(NDS_HAVE_COMPUTE_RENDERER) && defined(NDS_HAVE_SDL3)
+            // SDL's D3D9 watcher marks resize pending; the next renderer call
+            // executes its reset. Release all shared native references first,
+            // even if the fitted viewport's dimensions happen not to change.
+            const bool bottom_resize=event.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED&&
+                event.window.windowID==presentation.window_ids[1];
+            const bool bottom_reset=(event.type==SDL_EVENT_RENDER_TARGETS_RESET||
+                event.type==SDL_EVENT_RENDER_DEVICE_RESET)&&
+                event.render.windowID==presentation.window_ids[1];
+            if((bottom_resize||bottom_reset)&&!nds_survivor_host_reset_bottom()) {
+                compute_failed=true;running=false;break;
+            }
+#endif
             convert_mouse_event_to_logical_coordinates(event, presentation);
             if (event.type == SDL_QUIT) {
                 release_relative_mouse();
-                running = false;
+                if (player_may_leave()) running = false;
             }
             if (sdl_window_event_is(event, SDL_EVENT_WINDOW_CLOSE_REQUESTED)) {
                 release_relative_mouse();
-                running = false;
+                if (player_may_leave()) running = false;
             }
             if (sdl_window_event_is(event, SDL_EVENT_WINDOW_FOCUS_LOST) &&
                 is_presentation_window(event.window.windowID)) {
@@ -4215,26 +4843,19 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     function_key, sdl_event_shift(event), false,
                     &state_command);
                 if (state_shortcut) {
+                    if (state_command.action == NdsSavestateSlotAction::Load)
+                        finish_pending_save(true);
                     const NdsSavestateSlotResult result =
+                        state_command.action == NdsSavestateSlotAction::Save ?
+                        nds_savestate_slot_request_save(
+                            options.savestate_directory,
+                            {options.savestate_build_id, options.savestate_rom_sha1},
+                            state_command) :
                         nds_savestate_slot_execute(
                             options.savestate_directory,
-                            {options.savestate_build_id,
-                             options.savestate_rom_sha1},
+                            {options.savestate_build_id, options.savestate_rom_sha1},
                             state_command);
-                    savestate_notice = result.message;
-                    savestate_notice_until = SDL_GetPerformanceCounter() +
-                        frequency * 4u;
-                    std::fprintf(stderr, "[savestate] %s\n",
-                                 result.message.c_str());
-                    // Same instant into the perf log. stderr is not in a field
-                    // bundle and carries no timestamp; a load re-primes every
-                    // diagnostic baseline, so a bundle that cannot see where
-                    // the loads were reads the re-priming as a performance
-                    // event.
-                    nds_diagnostics_note_savestate(
-                        state_command.action == NdsSavestateSlotAction::Save
-                            ? "save" : "load",
-                        state_command.slot, result.success);
+                    show_savestate_result(result);
                     if (result.success &&
                         state_command.action ==
                             NdsSavestateSlotAction::Load)
@@ -4242,7 +4863,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 } else if (scancode == SDL_SCANCODE_ESCAPE) {
                     if (relative_mouse.captured() || virtual_stylus_active())
                         release_relative_mouse();
-                    else
+                    else if (player_may_leave())
                         running = false;
                 } else if (process_virtual_stylus_key(scancode, true)) {
                     // Consumed by the generic lower-screen pointer helper.
@@ -4259,7 +4880,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 } else if (mph_prime_active()) {
                     // Prime Controls replaces the normal keyboard keypad map;
                     // unbound keys must not leak through as DS buttons.
-                } else if (const uint16_t bit = key_bit(scancode)) {
+                } else if (const uint16_t bit = input_events.keyboard(options.keyboard_bindings, scancode)) {
                     ++host_key_presses;
                     keyboard_pressed |= bit;
                     publish_keys();
@@ -4282,7 +4903,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 } else if (mph_prime_active()) {
                     // See keydown path: ignore generic keyboard bindings
                     // while the Prime Controls capture owns the keyboard.
-                } else if (const uint16_t bit = key_bit(scancode)) {
+                } else if (const uint16_t bit = input_events.keyboard(options.keyboard_bindings, scancode)) {
                     keyboard_pressed &= static_cast<uint16_t>(~bit);
                     publish_keys();
                 }
@@ -4337,7 +4958,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 } else if (process_mph_prime_pad(MphPadInputKind::Button, button,
                                           true)) {
                     // Consumed by Prime Controls.
-                } else if (const uint16_t bit = controller_bit(button)) {
+                } else if (const uint16_t bit = input_events.gamepad(options.custom_gamepad_bindings
+                        ? options.gamepad_bindings : kNdsDefaultPad, button)) {
                     controller_pressed |= bit;
                     publish_keys();
                 }
@@ -4351,7 +4973,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 } else if (process_mph_prime_pad(MphPadInputKind::Button, button,
                                           false)) {
                     // Consumed by Prime Controls.
-                } else if (const uint16_t bit = controller_bit(button)) {
+                } else if (const uint16_t bit = input_events.gamepad(options.custom_gamepad_bindings
+                        ? options.gamepad_bindings : kNdsDefaultPad, button)) {
                     controller_pressed &= static_cast<uint16_t>(~bit);
                     publish_keys();
                 }
@@ -4418,10 +5041,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                         nds_title_plugin_presented()
                     ? NdsStackedRelativeMouseRoute::Touchscreen
                 : primary_left_down && !presentation.separate
-                    ? nds_route_stacked_relative_mouse_button(
+                    ? (presentation.pip && !relative_mouse.captured() &&
+                       nds_screen_touch_position(touch_placement,presentation.screen_widths[1],event.button.x,event.button.y,nullptr,nullptr)
+                        ? NdsStackedRelativeMouseRoute::Touchscreen : nds_route_stacked_relative_mouse_button(
                         options.relative_mouse_touch,
                         relative_mouse.captured(), stacked_top_screen,
-                        stacked_bottom_touch, event.button.x, event.button.y)
+                        stacked_bottom_touch, event.button.x, event.button.y))
                     : NdsStackedRelativeMouseRoute::None;
             bool virtual_stylus_mouse_consumed = false;
             if (event.type == SDL_MOUSEBUTTONDOWN &&
@@ -4917,21 +5542,138 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     nds_set_touch(128, 96, true);
             }
         }
+        if (options.custom_gamepad_bindings) {
+            // Button events handle digital bindings; poll signed axes here.
+            // Each row has one source, so clearing an axis row cannot release
+            // a different row's button. Keep host pointer/menu ownership.
+            uint16_t axis_rows = 0, axis_pressed = 0;
+            for (size_t row = 0; row < options.gamepad_bindings.size(); ++row) {
+                const int binding = options.gamepad_bindings[row];
+                if (binding < 100 || binding > 111) continue;
+                axis_rows |= kNdsButtonMasks[row];
+                if (!controller || runtime_menu_open() || virtual_stylus_active() ||
+                    mph_prime_controls_available) continue;
+                const int value = SDL_GameControllerGetAxis(controller,
+                    static_cast<decltype(SDL_CONTROLLER_AXIS_LEFTX)>((binding - 100) / 2));
+                if ((binding & 1) ? value > 16384 : value < -16384)
+                    axis_pressed |= kNdsButtonMasks[row];
+            }
+            const uint16_t next = (controller_pressed & ~axis_rows) | axis_pressed;
+            if (next != controller_pressed) {
+                controller_pressed = next;
+                publish_keys();
+            }
+        }
+        if (g_capture.opt.enabled) {
+            // Scripted input only: replaces whatever the (absent) desktop sent.
+            g_capture_frame = static_cast<long>(shown_frames) + 1;
+            const NdsCapture::Input scripted = g_capture.input_for(g_capture_frame);
+            nds_set_key_mask(static_cast<uint16_t>(0x0FFFu & ~scripted.keys));
+            nds_set_touch(static_cast<uint16_t>(scripted.tx),
+                          static_cast<uint16_t>(scripted.ty), scripted.touch);
+            if (scripted.aim_x || scripted.aim_y)
+                nds_title_patches_apply_mph_mouse_delta(scripted.aim_x, scripted.aim_y);
+        }
         publish_input_debug();
 
+        presented_virtual_stylus=mph_prime_virtual_stylus||generic_virtual_stylus;
+        // Quit/control requests are resolved while the producer is joined.
+        // Never start another guest transaction after SDL_QUIT/window close.
+        if (!running) break;
+        if (g_frontend_paused) {
+            // SDL events (including F-slot load/save) and the TCP pump remain
+            // active. Re-present the joined current image so resize/expose and
+            // state loads work while both guest CPUs/device clocks are frozen.
+            if(!present_current()){compute_failed=true;break;}
+#if NDS_STANDARD_REVIEW
+            standard_review.presented();
+#endif
+            wait_host_frame();
+            continue;
+        }
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+        if(nds_survivor_host_enabled()) {
+            nds_gpu2d_set_survivor_widths(
+                presentation.screen_widths[0],presentation.screen_widths[1]);
+        }
+#endif
         const uint64_t phase0 = SDL_GetPerformanceCounter();
-        const uint64_t now = scheduler_system_timestamp();
-        const uint64_t next_frame =
-            (now / kSystemCyclesPerFrame + 1u) * kSystemCyclesPerFrame;
-        while (running && scheduler_system_timestamp() < next_frame &&
-               !(scheduler_cpu_terminal_halted(0) &&
-                 scheduler_cpu_terminal_halted(1))) {
-            scheduler_run_round();
+        uint64_t latency_cycles_emu = latency_trace ? nds_frontend_latency::cycles() : 0;
+        uint64_t worker_emu_begin=phase0, worker_emu_end=phase0;
+        uint64_t frame_work_ticks=0;
+        bool producer_pending=false;
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+        OwnedPresentationFrame* presented=nullptr;
+        int building_slot=-1;
+        if (cpu_handoff) {
+            if (completed_slot>=0 &&
+                (owned_frames[completed_slot].audio_epoch!=nds_spu_presentation_epoch() ||
+                 owned_frames[completed_slot].digest_epoch!=g_frame_digest_epoch ||
+                 owned_frames[completed_slot].gl.scale!=nds_gpu3d_internal_scale()))
+                completed_slot=-1;
+            building_slot=completed_slot<0 ? 0 : 1-completed_slot;
+            auto& packet=owned_frames[building_slot];
+            packet.job=++produced_jobs; packet.digest_epoch=g_frame_digest_epoch;
+            cpu_handoff->Start([&,building_slot] {
+                // SDL changes the CALLING thread's priority. Do not assume the
+                // main thread's existing HIGH setting is inherited by pthreads.
+                if (!producer_priority_initialized) {
+                    if (!sdl_set_thread_priority_high())
+                        std::fprintf(stderr,"[sdl] CPU producer priority unchanged: %s\n",SDL_GetError());
+                    producer_priority_initialized=true;
+                }
+                auto& output=owned_frames[building_slot];
+                output.emu_begin=SDL_GetPerformanceCounter();
+                output.cycles_begin=latency_trace ? nds_frontend_latency::cycles() : 0;
+                const uint64_t now=scheduler_system_timestamp();
+                const uint64_t end=(now/kSystemCyclesPerFrame+1u)*kSystemCyclesPerFrame;
+                while (scheduler_system_timestamp()<end &&
+                       !(scheduler_cpu_terminal_halted(0) && scheduler_cpu_terminal_halted(1)))
+                    scheduler_run_round();
+                output.cycles_end=latency_trace ? nds_frontend_latency::cycles() : 0;
+                nds_headroom_stage(NDS_HEADROOM_OTHER);
+                output.emu_end=SDL_GetPerformanceCounter();
+                output.Capture(options,presentation.gl_top);
+            });
+            producer_pending=true;
+            if (completed_slot<0) {
+                try { cpu_handoff->Join(); }
+                catch (const std::exception& e) {
+                    std::fprintf(stderr,"[sdl] CPU producer failed: %s\n",e.what());
+                    compute_failed=true; running=false; break;
+                }
+                producer_pending=false; completed_slot=building_slot;
+                // Prime one completed packet without displaying it twice. The
+                // next loop samples controls for the next CPU frame, then
+                // presents this completed job while that producer runs.
+                if (!packet.valid) {
+                    compute_failed=!packet.powered_off; running=false; break;
+                }
+                if (mouse_down || touch_release_pending) ++touch_frames_held;
+                if (touch_release_pending && touch_frames_held>=2) {
+                    nds_set_touch(0,0,false); touch_release_pending=false;
+                }
+                continue;
+            }
+            presented=&owned_frames[completed_slot];
+            if (!presented->valid) {
+                compute_failed=!presented->powered_off; running=false; break;
+            }
+        } else
+#endif
+        {
+            const uint64_t now = scheduler_system_timestamp();
+            const uint64_t next_frame =
+                (now / kSystemCyclesPerFrame + 1u) * kSystemCyclesPerFrame;
+            while (running && scheduler_system_timestamp() < next_frame &&
+                   !(scheduler_cpu_terminal_halted(0) && scheduler_cpu_terminal_halted(1)))
+                scheduler_run_round();
+            nds_headroom_stage(NDS_HEADROOM_OTHER);
         }
         // A real DS power-off is an application lifecycle request, not a
         // debuggable terminal halt. Leave before presenting the powered-down
         // black framebuffer; main() performs durable state flushes.
-        if (nds_powered_off()) {
+        if (!cpu_handoff && nds_powered_off()) {
             std::fprintf(stderr,
                          "[sdl] guest requested power-off; closing\n");
             running = false;
@@ -4939,7 +5681,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         }
         uint64_t frame_emu_ticks = 0;
         {
-            frame_emu_ticks = SDL_GetPerformanceCounter() - phase0;
+            frame_emu_ticks = cpu_handoff ? 0 : SDL_GetPerformanceCounter() - phase0;
             phase_emu_ticks += frame_emu_ticks;
             if (frame_emu_ticks > max_emu_ticks) {
                 max_emu_ticks = frame_emu_ticks;
@@ -4949,7 +5691,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 ++slow_frames_32ms;
         }
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
-        if (nds_gpu3d_compute_runtime_failed()) {
+        if (!cpu_handoff && nds_gpu3d_compute_runtime_failed()) {
             compute_failed = true;
             running = false;
             break;
@@ -4967,33 +5709,61 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
 
         if (mouse_down || touch_release_pending)
             ++touch_frames_held;
-        if (touch_release_pending && touch_frames_held >= 2) {
+        if (!cpu_handoff && touch_release_pending && touch_frames_held >= 2) {
             nds_set_touch(0, 0, false);
             touch_release_pending = false;
         }
 
         const uint64_t phase1 = SDL_GetPerformanceCounter();
-        const uint32_t* const native_top = nds_gpu2d_framebuffer(0);
-        const uint32_t* top_pixels = native_top;
-        const uint32_t* bottom_pixels = nds_gpu2d_framebuffer(1);
-        uint16_t top_width = 256;
-        uint16_t bottom_width = 256;
-        const uint64_t adaptive_start = SDL_GetPerformanceCounter();
-        // Direct-present frames skip the adaptive compositor, so the HD
-        // surfaces must be invalidated here rather than inside it.
-        nds_gpu2d_invalidate_hd_frame();
-        if ((options.adaptive_screens & NDS_ADAPTIVE_TOP) &&
-            !nds_gpu2d_direct_present_frame_active())
-            top_pixels =
-                nds_gpu2d_adaptive_framebuffer(0, &top_width);
-        else if (nds_gpu2d_direct_present_frame_active())
-            top_width = nds_gpu3d_output_width();
-        if (options.adaptive_screens & NDS_ADAPTIVE_BOTTOM)
-            bottom_pixels =
-                nds_gpu2d_adaptive_framebuffer(1, &bottom_width);
-        phase_adaptive_ticks +=
-            SDL_GetPerformanceCounter() - adaptive_start;
-        observe_top_black_bands(native_top, shown_frames);
+        uint64_t latency_cycles_present = latency_trace ? nds_frontend_latency::cycles() : 0;
+        const uint32_t* native_top=nullptr;
+        const uint32_t* top_pixels=nullptr;
+        const uint32_t* bottom_pixels=nullptr;
+        uint16_t top_width=256,bottom_width=256;
+        const uint64_t adaptive_start=SDL_GetPerformanceCounter();
+        bool direct_present=false;
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+        const auto* survivor_frame=cpu_handoff?presented->gl.survivors:
+            nds_survivor_host_enabled()?nds_gpu2d_survivor_current():nullptr;
+        if(survivor_frame) {
+            native_top=survivor_frame->native_base[0];top_pixels=native_top;
+            bottom_pixels=survivor_frame->native_base[1];
+            top_width=survivor_frame->widths[0];bottom_width=survivor_frame->widths[1];
+            direct_present=true;
+            if(frame_digest_enabled()||g_black_band.enabled) {
+                native_top=nds_survivor_host_read(survivor_frame,0,false,nullptr);
+                if(frame_digest_enabled()) {
+                    top_pixels=native_top;
+                    bottom_pixels=nds_survivor_host_read(survivor_frame,1,true,&bottom_width);
+                }
+                observe_top_black_bands(native_top,shown_frames,
+                    cpu_handoff?presented->system_timestamp:scheduler_system_timestamp());
+            }
+            phase_adaptive_ticks+=SDL_GetPerformanceCounter()-adaptive_start;
+        } else if (cpu_handoff) {
+            native_top=presented->native_top.data();
+            top_pixels=presented->pixels[0].data(); bottom_pixels=presented->pixels[1].data();
+            top_width=presented->widths[0]; bottom_width=presented->widths[1];
+            direct_present=presented->direct;
+            phase_adaptive_ticks+=presented->adaptive_ticks;
+            observe_top_black_bands(native_top,shown_frames,presented->system_timestamp);
+        } else
+#endif
+        {
+            native_top=nds_gpu2d_framebuffer(0);
+            top_pixels=native_top; bottom_pixels=nds_gpu2d_framebuffer(1);
+            nds_gpu2d_invalidate_hd_frame();
+            const bool native_hd=presentation.gl_top && nds_gpu3d_internal_scale()>1u &&
+                                 nds_gpu3d_output_width()==256u;
+            direct_present=nds_gpu2d_direct_present_frame_active();
+            if (((options.adaptive_screens & NDS_ADAPTIVE_TOP) || native_hd) && !direct_present)
+                top_pixels=nds_gpu2d_adaptive_framebuffer(0,&top_width);
+            else if (direct_present) top_width=nds_gpu3d_output_width();
+            if (options.adaptive_screens & NDS_ADAPTIVE_BOTTOM)
+                bottom_pixels=nds_gpu2d_adaptive_framebuffer(1,&bottom_width);
+            phase_adaptive_ticks+=SDL_GetPerformanceCounter()-adaptive_start;
+            observe_top_black_bands(native_top,shown_frames);
+        }
         // At most ONE synthetic frame, presented ahead of the real one, so
         // the visible order stays real(N-1), blend(N-1,N), real(N). No
         // scheduler round, no input sampling, no audio production happens
@@ -5001,7 +5771,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // presenter is excluded above; direct-present frames are excluded
         // again per frame because their top surface lives on the GPU.
         if (interpolation_active && blend_cache.valid && !turbo_active &&
-            !nds_gpu2d_direct_present_frame_active() &&
+            !direct_present &&
             blend_cache.widths[0] == top_width &&
             blend_cache.widths[1] == bottom_width && audio_started &&
             audio_queue_count(audio, audio_queue) >
@@ -5042,12 +5812,64 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             runtime_ui,
             mph_prime_virtual_stylus || generic_virtual_stylus,
             mph_virtual_x, mph_virtual_y,
-            savestate_notice.empty() ? nullptr : savestate_notice.c_str());
+            savestate_notice.empty() ? nullptr : savestate_notice.c_str()
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+            ,cpu_handoff ? &presented->gl : nullptr
+#endif
+            );
+        const uint64_t presentation_end=SDL_GetPerformanceCounter();
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+        if (cpu_handoff) {
+            if (producer_pending) {
+                try { cpu_handoff->Join(); }
+                catch (const std::exception& e) {
+                    std::fprintf(stderr,"[sdl] CPU producer failed: %s\n",e.what());
+                    compute_failed=true; running=false; break;
+                }
+                producer_pending=false; completed_slot=building_slot;
+            }
+            const auto& produced=owned_frames[building_slot];
+            const auto& handoff_timing=cpu_handoff->LastTiming();
+            frame_work_ticks=std::max(presentation_end,handoff_timing.end)-phase0;
+            const auto overlap_begin=std::max(phase1,handoff_timing.begin);
+            const auto prefix_end=handoff_timing.first_request
+                ? handoff_timing.first_request : handoff_timing.end;
+            const auto overlap_end=std::min(presentation_end,prefix_end);
+            const auto overlap=overlap_end>overlap_begin ? overlap_end-overlap_begin : 0;
+            g_live_stats.cpu_render_handoff=1;
+            g_live_stats.cpu_frames_produced=produced.job;
+            g_live_stats.presented_job=presented->job;
+            g_live_stats.presented_system_timestamp=presented->system_timestamp;
+            g_live_stats.cpu_worker_cycles+=handoff_timing.cycles_end-handoff_timing.cycles_begin;
+            g_live_stats.cpu_main_requests+=handoff_timing.main_requests;
+            g_live_stats.cpu_overlap_ticks+=overlap;
+            if (overlap) ++g_live_stats.cpu_overlap_frames;
+            g_live_stats.cpu_prefix_cycles+=(handoff_timing.first_request
+                ? handoff_timing.cycles_first_request : handoff_timing.cycles_end)
+                -handoff_timing.cycles_begin;
+            worker_emu_begin=produced.emu_begin; worker_emu_end=produced.emu_end;
+            latency_cycles_emu=produced.cycles_begin; latency_cycles_present=produced.cycles_end;
+            frame_emu_ticks=worker_emu_end-worker_emu_begin;
+            phase_emu_ticks+=frame_emu_ticks;
+            if (frame_emu_ticks>max_emu_ticks) { max_emu_ticks=frame_emu_ticks; max_emu_frame=shown_frames; }
+            if (frame_emu_ticks*1000u>frequency*32u) ++slow_frames_32ms;
+            if (!produced.valid || nds_gpu3d_compute_runtime_failed()) {
+                compute_failed=!produced.powered_off; running=false; break;
+            }
+            if (touch_release_pending && touch_frames_held>=2) {
+                nds_set_touch(0,0,false); touch_release_pending=false;
+            }
+        }
+#endif
         if (!presentation_ticks.ok) {
+            std::fprintf(stderr,"[sdl] screen presentation failed\n");
             compute_failed = true;
             running = false;
             break;
         }
+        if (g_capture.opt.enabled)
+            g_capture.frame(g_capture_frame, top_pixels, top_width,
+                            bottom_pixels, bottom_width);
         phase_upload_ticks += presentation_ticks.upload;
         phase_draw_ticks += presentation_ticks.draw;
         phase_swap_ticks += presentation_ticks.swap;
@@ -5055,21 +5877,27 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // present so the hash cost is never inside a measured present phase.
         record_frame_digest(shown_frames, top_pixels, top_width,
                             bottom_pixels, bottom_width,
-                            nds_gpu2d_direct_present_frame_active());
+                            direct_present
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+                            ,cpu_handoff && presented->gl.has_hd ? &presented->gl.hd : nullptr,
+                            bool(cpu_handoff)
+#endif
+                            );
         if (interpolation_active &&
-            !nds_gpu2d_direct_present_frame_active()) {
+            !direct_present) {
             cache_presented_frame(blend_cache, 0, top_pixels, top_width);
             cache_presented_frame(blend_cache, 1, bottom_pixels, bottom_width);
             blend_cache.valid = true;
         } else {
             blend_cache.valid = false;
         }
-        phase_present_ticks += SDL_GetPerformanceCounter() - phase1;
+        phase_present_ticks += presentation_end - phase1;
         if (audio && audio_started) {
             const uint32_t queued = audio_queue_count(audio, audio_queue);
             audio_min_queue = std::min(audio_min_queue, queued);
         }
         const uint64_t phase2 = SDL_GetPerformanceCounter();
+        const uint64_t latency_cycles_drain = latency_trace ? nds_frontend_latency::cycles() : 0;
         // Glide: after the prebuffered start, the pacing allowance decays a
         // fixed step per frame from the prebuffer level down to the steady
         // 63 ms target, shedding the extra startup latency over a couple of
@@ -5080,12 +5908,17 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         else
             audio_pace_floor = kAudioQueueFrames;
         uint32_t queued = audio_queue_count(audio, audio_queue);
-        if (turbo_active) {
-            discard_spu_output();
+        const uint32_t latency_queue_before_drain = queued;
+        if (turbo_active && !g_capture.opt.enabled) {
+            if (!cpu_handoff) discard_spu_output();
         } else {
             queued = drain_audio(
                 audio, audio_queue, audio_started, audio_pace_floor,
-                audio_queue_error);
+                audio_queue_error
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+                ,cpu_handoff ? &presented->pcm : nullptr
+#endif
+                );
         }
         feed_host_mic(host_mic);
         const uint64_t frame_drain_ticks =
@@ -5111,67 +5944,18 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // under NDS_PROFILE_GPU, so it read zero in every normal run.
         const uint64_t frame_compute_map_ns =
             current_gpu3d_profile.compute_readback_ns >=
-                    governor_last_compute_map_ns
+                    last_compute_readback_ns
                 ? current_gpu3d_profile.compute_readback_ns -
-                      governor_last_compute_map_ns
+                      last_compute_readback_ns
                 : 0u;
-        governor_last_compute_map_ns =
+        last_compute_readback_ns =
             current_gpu3d_profile.compute_readback_ns;
-        NdsPerfGovernorSample governor_sample{};
-        governor_sample.emu_ms =
-            static_cast<double>(frame_emu_ticks) * 1000.0 /
-            static_cast<double>(frequency);
-        governor_sample.drain_ms =
-            static_cast<double>(frame_drain_ticks) * 1000.0 /
-            static_cast<double>(frequency);
-        governor_sample.budget_ms = 1000.0 / 60.0;
-        governor_sample.underruns_delta =
-            current_underruns >= governor_last_underruns
-                ? current_underruns - governor_last_underruns
-                : 0u;
-        governor_sample.compute_map_ms =
-            static_cast<double>(frame_compute_map_ns) / 1000000.0;
-        // The drain is only a headroom signal when it is actually the pacing
-        // sleep this frame: no device, pre-playback and turbo frames all read
-        // ~0 for reasons that have nothing to do with load.
-        governor_sample.headroom_valid =
-            static_cast<bool>(audio) && audio_started && !turbo_active;
-        governor_last_underruns = current_underruns;
-        const uint8_t governor_stage_before = perf_governor.stage;
-        if (nds_perf_governor_update(&perf_governor, governor_sample)) {
-            const uint8_t requested_stage = perf_governor.stage;
-            NdsPerfGovernorReason reason = perf_governor.last_reason;
-            bool applied = apply_performance_governor_stage(
-                options, presentation, requested_stage);
-            if (!applied) {
-                // Nothing was mutated by the failed apply, so the previously
-                // installed stage is still the live one. Report that stage and
-                // stop deciding: retrying a failing rebuild every
-                // engage_frames forever is a hitch generator, not a recovery.
-                perf_governor.stage = governor_stage_before;
-                nds_perf_governor_mark_apply_failed(&perf_governor);
-                reason = NdsPerfGovernorReason::ApplyFailed;
-                std::fprintf(stderr,
-                             "[governor] stage %u apply failed; "
-                             "governor disabled at stage %u\n",
-                             static_cast<unsigned>(requested_stage),
-                             static_cast<unsigned>(perf_governor.stage));
-            }
-            // Never a no-op N->N transition. A failed apply is reported even
-            // when the stage did not move, because the terminal state is the
-            // information.
-            if (perf_governor.stage != governor_stage_before || !applied) {
-                nds_perf_governor_record_transition(
-                    governor_stage_before, perf_governor.stage, reason,
-                    shown_frames, perf_governor.stage2_held,
-                    perf_governor.apply_failed);
-                nds_diagnostics_note_perf_governor_transition(
-                    governor_stage_before, perf_governor.stage,
-                    nds_perf_governor_reason_name(reason));
-            }
-        }
 
         ++shown_frames;
+        if (g_capture.failed() ||
+            (g_capture.opt.enabled && g_capture.opt.exit_at > 0 &&
+             static_cast<long>(shown_frames) >= g_capture.opt.exit_at))
+            running = false;
         ++fps_frames;
         g_live_stats.frames = shown_frames;
         g_live_stats.emu_ticks = phase_emu_ticks;
@@ -5184,16 +5968,32 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         g_live_stats.underruns = current_underruns;
         g_live_stats.real_presents = shown_frames;
         g_live_stats.synthetic_presents = synthetic_presents;
-        g_live_stats.perf_governor_stage = perf_governor.stage;
-        g_live_stats.perf_governor_over_frames = perf_governor.over_frames;
-        g_live_stats.perf_governor_under_frames =
-            perf_governor.under_frames;
-        g_live_stats.perf_governor_held = perf_governor.stage2_held ? 1u : 0u;
-        g_live_stats.perf_governor_apply_failed =
-            perf_governor.apply_failed ? 1u : 0u;
-        g_live_stats.perf_governor_transitions =
-            nds_perf_governor_history_total();
         const uint64_t counter = SDL_GetPerformanceCounter();
+        if (latency_trace)
+            nds_frontend_latency::frame({shown_frames, latency_loop,
+                cpu_handoff ? worker_emu_begin : phase0,
+                cpu_handoff ? worker_emu_end : phase0 + frame_emu_ticks, phase1, presentation_end,
+                phase2 + frame_drain_ticks, counter, latency_cycles_loop,
+                latency_cycles_emu, latency_cycles_present, latency_cycles_drain,
+                nds_frontend_latency::cycles(), latency_queue_begin,
+                latency_queue_before_drain, queued, current_underruns,
+                phase_adaptive_ticks - latency_adaptive_before,
+                presentation_ticks.upload, presentation_ticks.draw,
+                presentation_ticks.swap, frame_compute_map_ns,
+                audio_started ? 1u : 0u, presentation_ticks.pool_wait,
+                presentation_ticks.gl_setup, presentation_ticks.gl_error,
+                presentation_ticks.overlay, adaptive_start - phase1,
+                keyboard_pressed, g_input_debug.published_key_mask,
+                scheduler_system_timestamp(),g_live_stats.cpu_render_handoff,
+                g_live_stats.cpu_frames_produced,g_live_stats.presented_job,
+                g_live_stats.presented_system_timestamp,g_live_stats.cpu_overlap_ticks,
+                g_live_stats.cpu_worker_cycles});
+        record_frontend_pacing(counter, frame_emu_ticks, presentation_end - phase1,
+                               frequency,frame_work_ticks);
+        nds_headroom_field(shown_frames,1000.0*(counter-phase0)/frequency,
+            1000.0*(cpu_handoff?worker_emu_end-worker_emu_begin:frame_emu_ticks)/frequency,
+            1000.0*(presentation_end-phase1)/frequency,
+            1000.0*std::max(frame_work_ticks,presentation_end-phase0)/frequency);
         if (!savestate_notice.empty() && counter >= savestate_notice_until)
             savestate_notice.clear();
         g_live_stats.now_ticks = counter;
@@ -5205,26 +6005,16 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             const double fps = static_cast<double>(fps_frames) / seconds;
             const std::string fps_text =
                 std::to_string(fps).substr(0, 4) + " FPS";
-            const std::string governor_text =
-                perf_governor.apply_failed
-                    ? " - Gov disabled (apply failed, S" +
-                          std::to_string(perf_governor.stage) + ")"
-                    : perf_governor.stage
-                    ? " - Gov S" + std::to_string(perf_governor.stage) +
-                          (perf_governor.stage2_held ? " held" : "")
-                    : "";
             const std::string top_title = !savestate_notice.empty()
                 ? "ndsrecomp - " + savestate_notice
                 : presentation.separate
-                ? "ndsrecomp - Top Screen - " + fps_text + governor_text
-                : "ndsrecomp firmware preview - " + fps_text +
-                      governor_text;
+                ? "ndsrecomp - Top Screen - " + fps_text
+                : "ndsrecomp firmware preview - " + fps_text;
             SDL_SetWindowTitle(presentation.windows[0],
                                top_title.c_str());
             if (presentation.separate) {
                 const std::string bottom_title =
-                    "ndsrecomp - Bottom Screen - " + fps_text +
-                    governor_text;
+                    "ndsrecomp - Bottom Screen - " + fps_text;
                 SDL_SetWindowTitle(presentation.windows[1],
                                    bottom_title.c_str());
             }
@@ -5240,12 +6030,20 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         if (selftest_relative_mouse && relative_mouse_selftest_stage == 10)
             running = false;
 
-        if (scheduler_cpu_terminal_halted(0) &&
-            scheduler_cpu_terminal_halted(1)) {
+        if (!audio && !turbo_active && !g_capture.opt.enabled)
+            wait_host_frame();
+        else if (scheduler_cpu_terminal_halted(0) &&
+                 scheduler_cpu_terminal_halted(1))
             SDL_Delay(8);
-        }
     }
 
+    if (cpu_handoff) {
+        cpu_handoff.reset(); // drain/pump before SDL/GL teardown or durable flush
+        nds_hostprof_unregister_current_thread();
+        nds_hostprof_register_current_thread(NDS_HOSTPROF_ROLE_EMU);
+    }
+    if (audio) pause_audio(audio, true);
+    finish_pending_save(true);
     release_relative_mouse();
     nds_set_touch(0, 0, false);
     nds_set_key_mask(0x0FFFu);
@@ -5261,6 +6059,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                      options.exit_state_path.c_str(), saved ? "" : ": ",
                      saved ? "" : error.c_str());
     }
+    g_capture.finish(static_cast<long>(shown_frames));
+    nds_path_audit_frontend_closed(g_live_stats);
     g_live_stats.active = 0;
     g_input_debug.active = 0;
     nds_diagnostics_stop_performance_log();
@@ -5301,6 +6101,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             hd_capture.async_ns / 1e6 /
                 static_cast<double>(hd_capture.frames));
     }
+    nds_frontend_latency::finish();
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     nds_gpu2d_set_direct_present(false);
     nds_gpu2d_set_hd_capture(false);
@@ -5308,6 +6109,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
 #endif
     if (controller) SDL_GameControllerClose(controller);
     if (runtime_ui) {
+        g_runtime_menu_ui = nullptr;
         recomp_runtime_ui_destroy(runtime_ui);
         runtime_ui = nullptr;
     }
@@ -5373,7 +6175,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         (selftest_event_error || !selftest_key_up || !selftest_touch_up ||
          host_key_presses != 1 || host_touch_presses != 1 ||
          last_touch_event_x != bottom_content_left + 127 ||
-         last_touch_event_y != (presentation.separate ? 180 : 372) ||
+         last_touch_event_y != (presentation.separate ? 180 : 372 + presentation.gap) ||
          top_hash != 0xa0f41b93e4eefa55ull ||
          bottom_hash != 0x6c43b370e9cda730ull);
     const bool relative_mouse_selftest_failed = selftest_relative_mouse &&
@@ -5384,6 +6186,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     if (selftest_relative_mouse)
         std::fprintf(stderr, "[sdl] relative mouse self-test: %s\n",
                      relative_mouse_selftest_failed ? "FAIL" : "PASS");
+    if (g_capture.failed()) return 2;
     return (audio_failed || menu_selftest_failed ||
             relative_mouse_selftest_failed || compute_failed) ? 1 : 0;
 }
@@ -5398,6 +6201,33 @@ int nds_run_interactive_frontend(const NdsFrontendOptions&) {
 }
 
 #endif
+
+bool nds_frontend_read_runtime_menu(std::vector<uint32_t>& pixels,
+                                    unsigned* width, unsigned* height) {
+#if defined(NDS_HAVE_SDL3) || defined(NDS_HAVE_SDL2)
+    if (std::this_thread::get_id() != g_frontend_thread || !g_live_stats.active ||
+        !width || !height || !g_runtime_menu_ui ||
+        !recomp_runtime_ui_is_open(g_runtime_menu_ui) || g_runtime_menu_surface.empty())
+        return false;
+    pixels = g_runtime_menu_surface;
+    *width = g_runtime_menu_width;
+    *height = g_runtime_menu_height;
+    return true;
+#else
+    (void)pixels; (void)width; (void)height;
+    return false;
+#endif
+}
+
+bool nds_frontend_set_paused(bool paused) {
+    if (!g_live_stats.active) return false;
+    g_frontend_paused = paused;
+    return true;
+}
+
+bool nds_frontend_paused() {
+    return g_live_stats.active && g_frontend_paused;
+}
 
 bool nds_frontend_request_exit() {
 #if defined(NDS_HAVE_SDL3) || defined(NDS_HAVE_SDL2)
@@ -5510,12 +6340,35 @@ bool nds_frontend_debug_touch(uint16_t x, uint16_t y, bool down) {
     event.button.down = down;
 #endif
     event.button.clicks = 1;
-    event.button.x = (g_input_debug.bottom_content_left +
-                      static_cast<int>(x)) * kWindowScale;
-    event.button.y = (g_input_debug.separate ? static_cast<int>(y)
-                                             : kScreenHeight +
-                                                   static_cast<int>(y)) *
-                     kWindowScale;
+    const auto& touch=g_input_debug.bottom_touch;
+    const float logical_x = touch.x + (float(x)+0.5f)*touch.w/256.0f;
+    const float logical_y = touch.y + (float(y)+0.5f)*touch.h/192.0f;
+    SDL_Window* window = SDL_GetWindowFromID(event.button.windowID);
+    if (!window) return false;
+    const NdsWindowCanvas canvas{g_input_debug.bottom_canvas_width,
+        g_input_debug.bottom_canvas_height,
+        g_input_debug.bottom_canvas_integer ? NdsCanvasFit::Integer : NdsCanvasFit::Adaptive};
+    int window_width = 0, window_height = 0, pixel_width = 0, pixel_height = 0;
+    SDL_GetWindowSize(window, &window_width, &window_height);
+#if defined(NDS_HAVE_SDL3)
+    SDL_GetWindowSizeInPixels(window, &pixel_width, &pixel_height);
+#else
+    if (SDL_Renderer* renderer = SDL_GetRenderer(window))
+        SDL_GetRendererOutputSize(renderer, &pixel_width, &pixel_height);
+    else
+        SDL_GL_GetDrawableSize(window, &pixel_width, &pixel_height);
+#endif
+    float window_x = 0.0f, window_y = 0.0f;
+    if (!nds_canvas_point_to_window(canvas, window_width, window_height,
+            pixel_width, pixel_height, logical_x, logical_y, &window_x, &window_y))
+        return false;
+#if defined(NDS_HAVE_SDL3)
+    event.button.x = window_x;
+    event.button.y = window_y;
+#else
+    event.button.x = static_cast<int>(std::floor(window_x));
+    event.button.y = static_cast<int>(std::floor(window_y));
+#endif
     const bool pushed = sdl_push_event(event);
     if (pushed) ++g_input_debug.debug_touch_events;
     else ++g_input_debug.debug_event_errors;
@@ -5569,6 +6422,16 @@ void nds_frontend_live_stats(NdsFrontendLiveStats* out) {
 #endif
 }
 
+void nds_frontend_pacing_stats(NdsFrontendPacingStats* out, bool reset) {
+    if (reset) {
+        g_pacing_stats = {};
+        g_pacing_stats.armed = true;
+        g_pacing_stats.frequency = g_live_stats.freq;
+        g_pacing_previous_counter = 0;
+    }
+    if (out) *out = g_pacing_stats;
+}
+
 void nds_frontend_input_debug_state(NdsFrontendInputDebugState* out) {
     if (out) *out = g_input_debug;
 }
@@ -5613,3 +6476,10 @@ uint32_t nds_frontend_frame_digests(uint64_t from, uint32_t max,
     if (after - from > kFrameDigestRing) return 0;
     return copied;
 }
+
+bool nds_frontend_owner_review_enabled() {
+    const char* value = std::getenv("NDS_OWNER_REVIEW");
+    return value && std::strcmp(value, "1") == 0;
+}
+bool nds_frontend_owner_review_paused() { return nds_frontend_paused(); }
+void nds_frontend_owner_review_pause(bool paused) { nds_frontend_set_paused(paused); }
