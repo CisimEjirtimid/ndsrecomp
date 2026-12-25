@@ -1,4 +1,6 @@
 #include "savestate.h"
+#include "main_ram_geometry.h"
+#include <recomp_persistence/atomic_file.h>
 
 #include <algorithm>
 #include <array>
@@ -10,6 +12,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <memory>
+#include <utility>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -17,6 +22,12 @@
 
 #include "state.h"
 #include "scheduler.h"
+#if defined(NDS_AUDIT_MAIN_SHA)
+#include "path_audit.h"
+#endif
+#if defined(NDS_OFFLINE_ARM7)
+#include "offline_arm7.h"
+#endif
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -43,8 +54,15 @@ constexpr uint32_t kSectionVram = 0x4D415256u; // VRAM
 constexpr uint32_t kSectionGp2d = 0x44325047u; // GP2D
 constexpr uint32_t kSectionGp3d = 0x44335047u; // GP3D
 constexpr uint32_t kSectionSpu = 0x20555053u;  // SPU
+#if defined(NDS_OFFLINE_ARM7)
+constexpr uint32_t kSectionOff7 = 0x3746464fu; // OFF7
+#endif
 constexpr uint32_t kSectionVersion = 1u;
+#if defined(NDS_OFFLINE_ARM7)
+constexpr uint32_t kRequiredSections = 12u;
+#else
 constexpr uint32_t kRequiredSections = 11u;
+#endif
 
 struct Section {
     uint32_t tag = 0;
@@ -72,6 +90,9 @@ struct CoreState {
     NdsGpu2dSaveState gpu2d{};
     NdsGpu3dSaveState gpu3d{};
     NdsSpuSaveState spu{};
+#if defined(NDS_OFFLINE_ARM7)
+    std::vector<uint8_t> offline_arm7;
+#endif
 };
 
 std::atomic_flag g_transaction_active = ATOMIC_FLAG_INIT;
@@ -854,16 +875,52 @@ bool decode_gpu2d(const std::vector<uint8_t>& payload,
 std::vector<uint8_t> encode_gpu3d(const NdsGpu3dSaveState& state) {
     std::vector<uint8_t> out;
     put_vec8(out, state.device);
+    put_vec8(out, state.native_geometry);
     put_u64(out, state.arm9_timestamp);
     return out;
+}
+
+// States from before native_geometry hold a queued geometry command as a
+// 32-bit parameter, a command byte and three bytes of host padding, whatever
+// they were; the command is read as 32 bits now and must be below 0x100.
+// That stream's layout is fixed: the command FIFO and pipe open the GP3D
+// section, the stall queue lies a fixed distance from its end. A queue whose
+// counters don't fit is left for the validator to reject.
+void clear_old_command_padding(std::vector<uint8_t>& device) {
+    constexpr size_t kFifo = 32u;                       // two headers
+    constexpr size_t kPipe = kFifo + 12u + 256u * 8u;
+    constexpr size_t kAfterStall = 20u + 4u + 2048u * 4u + 235u;
+    constexpr size_t kStallSize = 12u + 64u * 8u;
+    if (device.size() < kPipe + 12u + 4u * 8u + kStallSize + kAfterStall) return;
+    const auto clear = [&](size_t at, uint32_t entries) {
+        const auto word = [&](size_t offset) {
+            uint32_t value = 0;
+            for (uint32_t byte = 0; byte < 4u; ++byte)
+                value |= static_cast<uint32_t>(device[offset + byte]) << (8u * byte);
+            return value;
+        };
+        if (word(at) > entries || word(at + 4u) >= entries || word(at + 8u) >= entries)
+            return;
+        for (uint32_t i = 0; i < entries; ++i)
+            std::memset(device.data() + at + 12u + i * 8u + 5u, 0, 3u);
+    };
+    clear(kFifo, 256u);
+    clear(kPipe, 4u);
+    clear(device.size() - kAfterStall - kStallSize, 64u);
 }
 
 bool decode_gpu3d(const std::vector<uint8_t>& payload,
                   NdsGpu3dSaveState* state) {
     size_t pos = 0;
     *state = NdsGpu3dSaveState{};
-    return read_vec8(payload, pos, &state->device) &&
-        read_u64(payload, pos, &state->arm9_timestamp) &&
+    if (!read_vec8(payload, pos, &state->device)) return false;
+    // States written before native_geometry existed hold only the timestamp
+    // here; they carry none (the validator checks what the build needs).
+    if (payload.size() - pos == sizeof(uint64_t))
+        clear_old_command_padding(state->device);
+    else if (!read_vec8(payload, pos, &state->native_geometry))
+        return false;
+    return read_u64(payload, pos, &state->arm9_timestamp) &&
         pos == payload.size();
 }
 
@@ -983,88 +1040,22 @@ bool known_section_tag(uint32_t tag) {
         tag == kSectionMemr || tag == kSectionCp15 ||
         tag == kSectionRtim || tag == kSectionIocr || tag == kSectionIopf ||
         tag == kSectionVram || tag == kSectionGp2d || tag == kSectionGp3d ||
-        tag == kSectionSpu;
+        tag == kSectionSpu
+#if defined(NDS_OFFLINE_ARM7)
+        || tag == kSectionOff7
+#endif
+        ;
 }
 
 bool atomic_write_file(const std::string& path,
                        const std::vector<uint8_t>& bytes,
                        std::string* error) {
     const std::filesystem::path dst(path);
-    const std::filesystem::path tmp =
-        dst.string() + ".tmp-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count());
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            set_error(error, "failed to open temporary savestate file");
-            return false;
-        }
-        out.write(reinterpret_cast<const char*>(bytes.data()),
-                  static_cast<std::streamsize>(bytes.size()));
-        out.flush();
-        if (!out) {
-            set_error(error, "failed to write temporary savestate file");
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
-    }
-    auto flush_file_to_disk = [&](const std::filesystem::path& file) {
-#if defined(_WIN32)
-        HANDLE h = CreateFileA(file.string().c_str(),
-                               GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ,
-                               nullptr,
-                               OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL,
-                               nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            set_error(error, "failed to reopen temporary savestate file");
-            return false;
-        }
-        const BOOL ok = FlushFileBuffers(h);
-        CloseHandle(h);
-        if (!ok) {
-            set_error(error, "failed to flush temporary savestate file");
-            return false;
-        }
-        return true;
-#else
-        const int fd = open(file.c_str(), O_RDONLY);
-        if (fd < 0) {
-            set_error(error, "failed to reopen temporary savestate file");
-            return false;
-        }
-        const bool ok = fsync(fd) == 0;
-        close(fd);
-        if (!ok) {
-            set_error(error, "failed to flush temporary savestate file");
-            return false;
-        }
-        return true;
-#endif
-    };
-    if (!flush_file_to_disk(tmp)) {
-        std::error_code ec;
-        std::filesystem::remove(tmp, ec);
+    if (!recomp_atomic_file_store(path.c_str(), bytes.data(), bytes.size())) {
+        set_error(error, "failed to atomically publish savestate file");
         return false;
     }
-#if defined(_WIN32)
-    if (!MoveFileExA(tmp.string().c_str(), path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        set_error(error, "failed to atomically replace savestate file");
-        std::error_code ec;
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
-#else
-    std::error_code ec;
-    std::filesystem::rename(tmp, dst, ec);
-    if (ec) {
-        set_error(error, "failed to atomically replace savestate file");
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
+#if !defined(_WIN32)
     const std::filesystem::path parent =
         dst.parent_path().empty() ? std::filesystem::path(".")
                                   : dst.parent_path();
@@ -1242,6 +1233,9 @@ bool export_core_state(CoreState* out, std::string* error) {
             *error = "failed to export device savestate sections";
         return false;
     }
+#if defined(NDS_OFFLINE_ARM7)
+    if (!nds_offline_arm7_snapshot(&out->offline_arm7, error)) return false;
+#endif
     return true;
 }
 
@@ -1257,6 +1251,9 @@ bool import_core_state(const CoreState& state, std::string* error) {
         !gpu3d_savestate_import(state.gpu3d, error) ||
         !scheduler_savestate_import(state.scheduler, error))
         return false;
+#if defined(NDS_OFFLINE_ARM7)
+    if (!nds_offline_arm7_import(state.offline_arm7, error)) return false;
+#endif
     bus_fast_refresh();
     runtime_savestate_invalidate_host_caches();
     return true;
@@ -1268,7 +1265,7 @@ bool validate_core_state(const CoreState& state, std::string* error) {
         return false;
     };
     const NdsBusMemorySnapshot& mem = state.memory;
-    if (mem.main_ram.size() != 4u * 1024u * 1024u ||
+    if (mem.main_ram.size() != kNdsMainRamBytes ||
         mem.itcm.size() != 32u * 1024u ||
         mem.dtcm.size() != 16u * 1024u ||
         mem.shared_wram.size() != 32u * 1024u ||
@@ -1307,6 +1304,9 @@ bool validate_core_state(const CoreState& state, std::string* error) {
         !gpu3d_savestate_validate(state.gpu3d, error) ||
         !spu_savestate_validate(state.spu, error))
         return false;
+#if defined(NDS_OFFLINE_ARM7)
+    if (!nds_offline_arm7_validate(state.offline_arm7, error)) return false;
+#endif
     const uint64_t now = state.scheduler.system_timestamp;
     auto pending_not_in_past = [&](uint64_t deadline) {
         return deadline == UINT64_MAX || deadline >= now ||
@@ -1345,11 +1345,10 @@ bool transaction_allowed(std::string* error) {
     return true;
 }
 
-}  // namespace
-
-bool nds_savestate_save_core(const std::string& path,
-                             const NdsSavestateIdentity& identity,
-                             std::string* error) {
+// Only the scheduler-owner capture touches emulation state. The worker below
+// owns every vector/field it encodes and never calls an exporter or validator.
+bool capture_core(const NdsSavestateIdentity& identity, CoreState* core,
+                  std::string* error) {
     TransactionGuard transaction;
     if (!transaction.locked) {
         set_error(error, "savestate requires the scheduler owner between rounds");
@@ -1365,10 +1364,14 @@ bool nds_savestate_save_core(const std::string& path,
         return false;
     }
 
-    CoreState core{};
-    if (!export_core_state(&core, error)) return false;
-    if (!validate_core_state(core, error)) return false;
+    if (!export_core_state(core, error)) return false;
+    if (!validate_core_state(*core, error)) return false;
 
+    return true;
+}
+
+bool publish_core(const std::string& path, const NdsSavestateIdentity& identity,
+                  const CoreState& core, std::string* error) {
     std::vector<Section> sections;
     if (!append_section(sections, kSectionIden, encode_identity(identity), error) ||
         !append_section(sections, kSectionSchd,
@@ -1389,13 +1392,118 @@ bool nds_savestate_save_core(const std::string& path,
                         encode_gpu3d(core.gpu3d), error) ||
         !append_section(sections, kSectionSpu, encode_spu(core.spu), error))
         return false;
+#if defined(NDS_OFFLINE_ARM7)
+    if (!append_section(sections, kSectionOff7, core.offline_arm7, error)) return false;
+#endif
 
     return atomic_write_file(path, build_file(sections), error);
+}
+
+// One accepted save, including its unconsumed completion. No request is
+// silently replaced. The worker never takes this mutex or accesses live state.
+std::mutex g_async_save_mutex;
+std::future<NdsSavestateAsyncSaveResult> g_async_save;
+bool g_async_capture_active = false;
+
+}  // namespace
+
+void nds_savestate_wait_for_pending_save() {
+    std::lock_guard<std::mutex> lock(g_async_save_mutex);
+    if (g_async_save.valid()) g_async_save.wait();
+}
+
+bool nds_savestate_save_core(const std::string& path,
+                             const NdsSavestateIdentity& identity,
+                             std::string* error) {
+    // Preserve accepted-save ordering for synchronous/debug callers as well as
+    // frontend loads. Waiting does not consume the frontend completion/error.
+    nds_savestate_wait_for_pending_save();
+    CoreState core{};
+    if (!capture_core(identity, &core, error)) return false;
+    return publish_core(path, identity, core, error);
+}
+
+bool nds_savestate_save_core_async(const std::string& path,
+                                   const NdsSavestateIdentity& identity,
+                                   std::string* error) {
+    bool reserved = false;
+    try {
+        {
+            std::lock_guard<std::mutex> lock(g_async_save_mutex);
+            if (g_async_save.valid() || g_async_capture_active) {
+                set_error(error, "a save is already pending; try again after it finishes");
+                return false;
+            }
+            g_async_capture_active = reserved = true;
+        }
+        // Export/eligibility hooks run only on the owner, outside the worker
+        // mutex. A nested sync operation can then decline through the existing
+        // TransactionGuard instead of deadlocking in a user eligibility hook.
+        auto core = std::make_unique<CoreState>();
+        if (!capture_core(identity, core.get(), error)) {
+            std::lock_guard<std::mutex> lock(g_async_save_mutex);
+            g_async_capture_active = false;
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(g_async_save_mutex);
+        g_async_save = std::async(std::launch::async,
+            [path, identity, core = std::move(core)] {
+                NdsSavestateAsyncSaveResult result{};
+                try {
+                    const auto parent = std::filesystem::path(path).parent_path();
+                    std::error_code ec;
+                    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+                    if (ec) {
+                        result.error = "could not create savestate directory: " + ec.message();
+                        return result;
+                    }
+                    result.success = publish_core(path, identity, *core, &result.error);
+                    if (result.success) {
+                        result.size_bytes = std::filesystem::file_size(path, ec);
+                        if (ec) result.size_bytes = 0;
+                        const auto modified = std::filesystem::last_write_time(path, ec);
+                        if (!ec) {
+                            const auto system_time = std::chrono::time_point_cast<
+                                std::chrono::system_clock::duration>(modified -
+                                std::filesystem::file_time_type::clock::now() +
+                                std::chrono::system_clock::now());
+                            result.modified_unix_seconds = std::chrono::duration_cast<
+                                std::chrono::seconds>(system_time.time_since_epoch()).count();
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    result.error = e.what();
+                } catch (...) {
+                    result.error = "unknown savestate publication failure";
+                }
+                return result;
+            });
+        g_async_capture_active = false;
+        return true;
+    } catch (const std::exception& e) {
+        if (reserved) {
+            std::lock_guard<std::mutex> lock(g_async_save_mutex);
+            g_async_capture_active = false;
+        }
+        set_error(error, e.what());
+        return false;
+    }
+}
+
+bool nds_savestate_poll_save_core(NdsSavestateAsyncSaveResult* result) {
+    if (!result) return false;
+    std::lock_guard<std::mutex> lock(g_async_save_mutex);
+    if (!g_async_save.valid() ||
+        g_async_save.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return false;
+    *result = g_async_save.get();
+    return true;
 }
 
 bool nds_savestate_load_core(const std::string& path,
                              const NdsSavestateIdentity& expected_identity,
                              std::string* error) {
+    nds_savestate_wait_for_pending_save();
     TransactionGuard transaction;
     if (!transaction.locked) {
         set_error(error, "savestate requires the scheduler owner between rounds");
@@ -1477,6 +1585,12 @@ bool nds_savestate_load_core(const std::string& path,
         set_error(error, "SPU section is missing or corrupt");
         return false;
     }
+#if defined(NDS_OFFLINE_ARM7)
+    if (!find_section(sections, kSectionOff7, &loaded.offline_arm7)) {
+        set_error(error, "native ARM7 service section is missing");
+        return false;
+    }
+#endif
     // Historical mutable flash is session-local after load. This override is
     // applied after decoding so no state file can opt itself back into
     // replacing canonical battery files. Rollback still restores the prior
@@ -1487,6 +1601,9 @@ bool nds_savestate_load_core(const std::string& path,
 
     CoreState previous{};
     if (!export_core_state(&previous, error)) return false;
+#if defined(NDS_AUDIT_MAIN_SHA)
+    nds_path_audit_before_restore();
+#endif
     if (!import_core_state(loaded, error)) {
         const std::string primary = error ? *error : std::string{};
         std::string rollback_error;

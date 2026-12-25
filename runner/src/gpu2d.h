@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include "gpu3d_survivors.h"
 
 // ---- Threaded scanline rendering -----------------------------------------
 // Per-scanline rendering can run on worker threads driven from a per-line
@@ -64,6 +65,27 @@ void nds_gpu2d_reset();
 void nds_gpu2d_stop();
 uint32_t nds_gpu2d_read(uint32_t addr, uint32_t width);
 void nds_gpu2d_write(uint32_t addr, uint32_t value, uint32_t width);
+
+// Always-on 2D register change history. Every guest write that changes the
+// latched state of either engine (DISPCNT, BGCNT, scroll, affine, windows,
+// mosaic, blend, brightness, capture) is recorded with the display frame and
+// scanline it landed on. Rewrites of identical values are not events, so the
+// ring keeps a long window of genuine changes (HUD sway, fades, effects).
+// Offset is relative to the engine base (0x04000000 / 0x04001000). Like the
+// palette ring this is process-lifetime observer history.
+struct NdsGpu2dRegChange {
+    uint64_t seq;
+    uint64_t frame;
+    uint16_t line;
+    uint16_t offset;
+    uint8_t engine;
+    uint8_t width;
+    uint32_t value;
+};
+constexpr uint32_t NDS_GPU2D_REG_CHANGE_RING = 16384u;
+uint64_t nds_gpu2d_reg_change_total();
+uint32_t nds_gpu2d_reg_changes(uint64_t from_seq, uint32_t max,
+                               NdsGpu2dRegChange* out);
 void nds_gpu2d_render_scanline(int line);
 void nds_gpu2d_render_frame();
 void nds_gpu2d_start_frame();
@@ -81,7 +103,11 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width);
 void nds_gpu2d_set_adaptive_skybox_fill(bool enabled);
 // Title-audited transparent text HUD composition for wide 3D scenes.
 void nds_gpu2d_set_adaptive_hud_anchor(bool enabled,
-                                       uint16_t center_width);
+                                       uint16_t center_width, bool fill_gaps = false);
+// Title-declared gap-fill source (gpu2d_window.h NdsGpu2dHudGap). Invalid
+// source columns or scrolls fall back to the seam stretch / live scroll.
+struct NdsGpu2dHudGap;
+void nds_gpu2d_set_adaptive_hud_gap(const NdsGpu2dHudGap& gap);
 // Title-owned escape hatch for adaptive scenes whose widened 3D projection has
 // not been audited yet. The presenter still uses the adaptive window width,
 // but the source pixels remain a centered native-width composite.
@@ -95,6 +121,10 @@ void nds_gpu2d_set_adaptive_center_max_polygons(uint32_t max_polygons);
 // surface. Any unsupported state keeps the normal CPU compositor/readback.
 struct NdsGpu2dDirectFrame {
     const uint32_t* object_pixels;  // RGBA8UI: RGB6/priority + OBJ alpha code
+    // Optional 1x192 RGBA32UI scanline parameters: backdrop, BLDCNT/brightness,
+    // EVA/EVB/EVY/3D priority, RenderXPos. Object R[6]/G[6] carry window masks.
+    // RenderXPos bit31 marks an already composed BGRA8 fallback row instead.
+    const uint32_t* raster_params;
     uint16_t width;
     uint32_t backdrop_color;        // RGB6 channels in bits 0/8/16
     uint16_t bldcnt;
@@ -106,7 +136,7 @@ struct NdsGpu2dDirectFrame {
     uint16_t render_xpos;
 };
 // Host-only internal-resolution (HD) composite description, emitted by the
-// adaptive wide compositor.
+// layer compositor at native or adaptive width.
 //
 // The DS resolves its layer stack per pixel to a "top" and a "below", then
 // blends them. Only one layer in that stack -- the 3D layer -- has any extra
@@ -124,7 +154,8 @@ struct NdsGpu2dDirectFrame {
 // only the 3D layer gains resolution.
 struct NdsGpu2dHdFrame {
     // RG32UI pairs, width x 192: [0] = RGB6 colour (channels at bits
-    // 0/8/16), [1] = BLDCNT target in bits 0..5 | effects enable bit 7 |
+    // 0/8/16), [1] = BLDCNT target in bits 0..5 | BG0 hidden bit 6 |
+    // effects enable bit 7 |
     // alpha << 8 | priority << 16 | order << 24. Alpha follows the CPU Pixel
     // convention: 0 = no alpha blend, 1..16 = OBJ alpha, 0xFF = the BLDCNT
     // EVA/EVB pair.
@@ -151,6 +182,9 @@ bool nds_gpu2d_hd_frame(NdsGpu2dHdFrame* out);
 // Same snapshot without the consumption counter bump, for observers (the
 // presented-frame digest ring) that must not look like a presenter.
 bool nds_gpu2d_hd_frame_peek(NdsGpu2dHdFrame* out);
+// Main presenter consumed an already owned snapshot. Does not inspect/drain
+// live compositor state; callers serialize profile queries at a CPU join.
+void nds_gpu2d_note_owned_hd_presented();
 // Must be called by the frontend once per presented frame, before deciding
 // whether to run the adaptive compositor at all. The adaptive path is skipped
 // entirely on direct-present frames, so without this the surfaces from the
@@ -225,6 +259,7 @@ uint8_t nds_gpu2d_layer_capture();
 bool nds_gpu2d_layers(NdsGpu2dLayers* out);
 
 void nds_gpu2d_set_direct_present(bool enabled);
+void nds_gpu2d_set_direct_windows(bool enabled);
 bool nds_gpu2d_direct_frame_active();
 // Presentation trails rasterization by one frame boundary. This reports the
 // eligibility latched for the framebuffer currently exposed by
@@ -286,6 +321,7 @@ struct NdsGpu2dProfile {
     uint64_t no_effect_lines[2];
     uint64_t scanlines;
     uint64_t direct_frames;
+    uint64_t window_direct_unsupported_lines;
     // Frames the adaptive compositor emitted HD layer surfaces for.
     uint64_t hd_frames;
     // Frames the presenter actually consumed those surfaces for.

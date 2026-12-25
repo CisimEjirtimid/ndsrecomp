@@ -1,3 +1,4 @@
+#include "display_limits.h"
 #include "gpu2d.h"
 #include "host_profile.h"
 #include "gpu2d_window.h"
@@ -24,6 +25,10 @@
 #include "title_patches.h"
 #include "vram.h"
 #include "emu_profile.h"
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+#include "melonds_compute/CpuSurvivorHost.h"
+#include "cpu_render_handoff.h"
+#endif
 
 namespace {
 
@@ -115,7 +120,7 @@ struct Pixel {
 
 std::array<Unit,2> g_unit{};
 using Frame = std::array<uint32_t, 256 * 192>;
-constexpr int kMaxAdaptiveWidth = 448;
+constexpr int kMaxAdaptiveWidth = kNdsMaxAdaptiveWidth;
 using AdaptiveFrame = std::array<uint32_t, kMaxAdaptiveWidth * 192>;
 // melonDS draws into the back buffer during the active frame and publishes it
 // only in GPU::FinishFrame, after VBlank. Keeping the same lifecycle matters
@@ -163,6 +168,9 @@ NdsGpu2dDirectFrame g_direct_current_frame{};
 NdsGpu2dDirectFrame g_direct_present_frame{};
 unsigned g_direct_object_write = 0;
 bool g_direct_present_enabled = false;
+bool g_direct_windows_enabled = false;
+std::array<std::array<uint32_t, 192 * 4>, 2> g_direct_raster_params{};
+std::atomic<uint64_t> g_window_direct_unsupported_lines{0};
 bool g_direct_frame_active = false;
 
 // Internal-resolution (HD) emit. Two native-width surfaces describing the 2D
@@ -173,9 +181,9 @@ std::vector<uint32_t> g_hd_top_pixels;
 std::vector<uint32_t> g_hd_below_pixels;
 NdsGpu2dHdFrame g_hd_frame{};
 
-uint32_t hd_meta(const Pixel& p, bool effects_enabled) {
+uint32_t hd_meta(const Pixel& p, uint8_t window_mask) {
     return static_cast<uint32_t>(p.target & 0x3Fu) |
-           (effects_enabled ? 0x80u : 0u) |
+           nds_gpu2d_hd_window_metadata(window_mask) |
            (static_cast<uint32_t>(p.alpha) << 8) |
            (static_cast<uint32_t>(p.priority) << 16) |
            (static_cast<uint32_t>(p.order) << 24);
@@ -185,8 +193,35 @@ bool g_frame_capture_active = false;
 bool g_present_capture_active = false;
 uint32_t g_direct_force_cpu_frames = 0;
 bool g_adaptive_hud_anchor = false;
+bool g_adaptive_hud_gap_fill = false;
 int g_adaptive_hud_center_width = 64;
+// Title-declared gap fill: one native seam column per side (-1 = stretch the
+// two seam-adjacent columns) and, per BG, the horizontal scroll at which that
+// column is sampled (-1 = the live scroll). See NdsGpu2dHudGap.
+NdsGpu2dHudGap g_adaptive_hud_gap{};
 int g_front = 0;
+bool g_survivors_enabled = false;
+std::array<nds_survivors::Frame,2> g_survivors;
+std::array<bool,2> g_survivor_collecting{};
+std::array<uint16_t,2> g_survivor_widths{256,256};
+uint64_t g_survivor_identity = 0;
+int g_survivor_pending = -1;
+void invalidate_survivors() {
+    g_survivor_collecting.fill(false); g_survivor_pending = -1;
+    for(auto& frame:g_survivors){frame.lines=0;frame.needs_gpu={};frame.native_base={};}
+}
+void begin_survivors(unsigned buffer) {
+    auto& frame=g_survivors[buffer];
+    frame.native_layers.resize(nds_survivors::Rows*nds_survivors::NativeWidth*4);
+    frame.wide_layers.resize(nds_survivors::Rows*nds_survivors::MaxWidth*4);
+    frame.native_objects.resize(nds_survivors::Rows*nds_survivors::NativeWidth);
+    frame.wide_objects.resize(nds_survivors::Rows*nds_survivors::MaxWidth);
+    frame.rows.fill(0);frame.widths=g_survivor_widths;frame.needs_gpu={};
+    frame.identity=++g_survivor_identity;frame.buffer=buffer;frame.lines=0;
+    frame.capture=(g_unit[0].capture&0x80000000u)||g_unit[0].capture_latch;
+    for(unsigned screen=0;screen<2;++screen)frame.native_base[screen]=g_fb[buffer][screen].data();
+    g_survivor_collecting[buffer]=true;
+}
 uint64_t g_render_ns = 0;
 uint64_t g_obj_ns = 0;
 uint64_t g_engine_ns[2] = {};
@@ -241,7 +276,8 @@ NdsGpu2dDirectClass direct_scene_class() {
     if (!bg0_3d) return NDS_GPU2D_DIRECT_NO_BG0_3D;
     // The direct OBJ presenter has no DS window mask or OBJ-window coverage.
     // Route every windowed scene through the adaptive compositor instead.
-    if (u.dispcnt & NDS_GPU2D_DISPCNT_WINDOW_ENABLE_MASK)
+    if ((!g_direct_windows_enabled || g_adaptive_skybox_fill) &&
+        (u.dispcnt & NDS_GPU2D_DISPCNT_WINDOW_ENABLE_MASK))
         return NDS_GPU2D_DIRECT_WINDOWS;
     const uint32_t extra_bg_mask = (u.dispcnt >> 9u) & 7u;
     if (extra_bg_mask != 0u) return NDS_GPU2D_DIRECT_EXTRA_BG;
@@ -845,6 +881,49 @@ void decode_bg_line(const Unit& u, int engine, int bg, int y,
     }
 }
 
+// One layer's invented-gap fill for one scanline of an anchored adaptive
+// HUD. Every adaptive presentation path resolves gap pixels through this so
+// they cannot disagree. With a valid title-declared seam column a side is
+// `flat`: the whole gap row is that column's raw colour (bit 15 = opaque).
+// A declared reference scroll samples the column at the scroll the HUD was
+// authored at, so guest HOFS sway cannot slide different frame art under the
+// flat filler; without one (or for non-text layers, which have no HOFS) the
+// live decoded line supplies it. A side without a declared column is not
+// flat and keeps the per-pixel two-column seam stretch from
+// nds_gpu2d_adaptive_hud_x.
+struct HudGapLine {
+    uint16_t color[2]{};
+    bool flat[2]{};
+};
+
+HudGapLine adaptive_hud_gap_line(const Unit& u, int engine, int bg, int y,
+                                 const uint8_t* palette,
+                                 const NdsVramRendererView& vram,
+                                 const BgLine& live, int center_width,
+                                 const NdsGpu2dHudGap& gap) {
+    HudGapLine out{};
+    const int scroll = bg >= 0 && bg < 4 ? gap.scroll_x[bg] : -1;
+    const bool reference = scroll >= 0 && bg_kind(u, bg) == BgKind::Text;
+    for (int side = 0; side < 2; ++side) {
+        const int x = gap.source[side];
+        if (!nds_gpu2d_adaptive_hud_gap_source_valid(side, x, center_width))
+            continue;
+        out.flat[side] = true;
+        if (!reference) {
+            out.color[side] = live.color[x];
+            continue;
+        }
+        Unit latched = u;
+        latched.bgx[bg] = static_cast<uint16_t>(scroll);
+        TextLine line =
+            prepare_text_line(latched, engine, bg, y, palette, &vram);
+        const Pixel p = text_pixel(line, x);
+        out.color[side] =
+            p.valid ? static_cast<uint16_t>(p.color | 0x8000u) : 0u;
+    }
+    return out;
+}
+
 void put_obj(Pixel* line, int width, int x, const Pixel& p) {
     if (x < 0 || x >= width || !p.valid) return;
     // OAM index is resolved by visiting entries from 127 down to 0: an equal
@@ -857,7 +936,10 @@ void render_obj_line(const Unit& u, int engine, int line_y, Pixel* out,
                      int out_width,
                      const uint8_t* oam, const uint8_t* palette,
                      const NdsVramRendererView& vram,
-                     uint8_t* obj_window = nullptr) {
+                     uint8_t* obj_window = nullptr,
+                     int hud_anchor = -1, int hud_center_width = -1) {
+    const bool anchor=hud_anchor<0?g_adaptive_hud_anchor:hud_anchor!=0;
+    const int center_width=hud_center_width<0?g_adaptive_hud_center_width:hud_center_width;
     std::fill_n(out, out_width, Pixel{});
     if (obj_window) std::fill_n(obj_window, out_width, 0u);
     if (!(u.dispcnt&0x1000u)) return;
@@ -881,12 +963,12 @@ void render_obj_line(const Unit& u, int engine, int line_y, Pixel* out,
             int output_sx = sx;
             if (out_width > 256) {
                 const int extra = (out_width - 256) / 2;
-                if (engine == 0 && g_adaptive_hud_anchor) {
+                if (engine == 0 && anchor) {
                     const int center = sx + bw / 2;
                     const int center_left =
-                        (256 - g_adaptive_hud_center_width) / 2;
+                        (256 - center_width) / 2;
                     const int center_right =
-                        center_left + g_adaptive_hud_center_width;
+                        center_left + center_width;
                     // Keep the title-configured center HUD band together and
                     // move authored left/right OBJ bands to the enhanced
                     // corners.
@@ -1072,9 +1154,12 @@ uint32_t compose(const Unit& u, const Pixel& top, const Pixel& below,
 // the DISPCAPCNT enable latch). See docs/device_work_parallelization.md.
 struct LineScratch {
     std::array<BgLine, 4> bg_lines{};
+    std::array<HudGapLine, 4> gap_lines{};
     std::array<uint32_t, 256> comp6{};
     std::array<Pixel, 256> obj{};
     std::array<uint8_t, 256> obj_window{};
+    std::array<Pixel,nds_survivors::MaxWidth> survivor_obj{};
+    std::array<uint8_t,nds_survivors::MaxWidth> survivor_window{};
     // Profiling accumulators, merged into the module counters at a drain so
     // concurrent renders cannot tear them.
     uint64_t obj_ns = 0;
@@ -1107,6 +1192,15 @@ struct LineJob {
     uint32_t capw = 0;
     uint8_t direct_class = 0;
     uint8_t direct_extra_bg_mask = 0;
+    uint32_t* direct_pixels = nullptr;
+    uint32_t* direct_params = nullptr;
+    uint16_t direct_width = 0;
+    bool direct_powered = true;
+    bool direct_fallback = false;
+    bool survivors = false;
+    bool survivor_anchor = false, survivor_gap_fill = false;
+    uint16_t survivor_center_width = 64;
+    NdsGpu2dHudGap survivor_gap{};
     // Staged display capture. The pixels are produced by whichever thread
     // renders the line; the write into guest VRAM, and the texture-generation
     // bump that goes with it, are applied by the scheduler thread in line
@@ -1891,6 +1985,113 @@ void record_layer_line(const LineJob& job, int engine, const LineScratch& sc,
     }
 }
 
+// Rows containing only 3D, OBJ and backdrop need one packed OBJ/window word
+// per cell. Keep the independent native HUD view, but leave final composition
+// and CPU base materialization to the GPU consumer.
+void render_compact_survivor_line(const LineJob& job, LineScratch& sc) {
+    using namespace nds_survivors;
+    auto& frame=g_survivors[job.buffer];
+    const auto* row=frame.row(job.y);
+    const Unit& u=job.unit[0];
+    const unsigned width=row[LayerWidth];
+    const NdsGpu2dWindowState windows{u.dispcnt,u.win};
+    const bool windowed=(u.dispcnt&NDS_GPU2D_DISPCNT_WINDOW_ENABLE_MASK)!=0;
+    auto pack=[&](unsigned out_width,const Pixel* objects,const uint8_t* object_window,bool wide,uint32_t* dst) {
+        const int extra=(int(out_width)-256)/2;
+        for(unsigned x=0;x<out_width;++x) {
+            uint8_t mask=0x3Fu;
+            if(windowed) {
+                const int hud_x=wide?nds_gpu2d_adaptive_hud_x(x,out_width,job.survivor_anchor,job.survivor_center_width):int(x);
+                const uint8_t wx=wide?nds_gpu2d_adaptive_window_x(x,extra,hud_x):uint8_t(x);
+                mask=nds_gpu2d_window_mask(windows,wx,uint8_t(job.y),object_window[x]!=0);
+            }
+            const auto& p=objects[x];
+            dst[x]=nds_gpu2d_pack_direct_pixel(p.color,p.priority,p.alpha,p.valid,mask);
+        }
+    };
+    render_obj_line(u,0,job.y,sc.obj.data(),NativeWidth,job.oam[0],job.palette[0],*job.vram[0],sc.obj_window.data(),0,job.survivor_center_width);
+    auto* native=frame.native_objects.data()+job.y*NativeWidth;
+    pack(NativeWidth,sc.obj.data(),sc.obj_window.data(),false,native);
+    auto* wide=frame.wide_objects.data()+job.y*MaxWidth;
+    if(row[Flags]&CenterNative) {
+        const unsigned extra=(width-NativeWidth)/2;
+        std::fill_n(wide,width,nds_gpu2d_pack_direct_pixel(0,0,0,true,0x10u));
+        std::copy_n(native,NativeWidth,wide+extra);
+    } else if(width==NativeWidth)std::copy_n(native,NativeWidth,wide);
+    else {
+        render_obj_line(u,0,job.y,sc.survivor_obj.data(),width,job.oam[0],job.palette[0],*job.vram[0],sc.survivor_window.data(),job.survivor_anchor,job.survivor_center_width);
+        pack(width,sc.survivor_obj.data(),sc.survivor_window.data(),true,wide);
+    }
+}
+
+// Decode each native BG once. The native and adaptive planes deliberately
+// select their own OBJ/window positions; cropping anchored HUD pixels would
+// corrupt native observations and current-build snapshots.
+void render_survivor_line(LineJob& job, LineScratch& sc) {
+    using namespace nds_survivors;
+    auto& frame=g_survivors[job.buffer];
+    const auto* row=frame.row(job.y);
+    if(row[Flags]&CompactObj) {render_compact_survivor_line(job,sc);return;}
+    const Unit& u=job.unit[0];
+    const unsigned width=row[LayerWidth];
+    const bool center=(row[Flags]&CenterNative)!=0;
+    const auto* palette=job.palette[0];const auto* oam=job.oam[0];
+    const auto& vram=*job.vram[0];
+    int bgs[4]{};unsigned count=0;
+    const uint8_t active=bg_active_mask(u,true);
+    for(int bg=0;bg<4;++bg)if(active&(1u<<bg)) {
+        bgs[count]=bg;decode_bg_line(u,0,bg,job.y,palette,vram,sc.bg_lines[count]);
+        sc.gap_lines[count]=job.survivor_gap_fill
+            ?adaptive_hud_gap_line(u,0,bg,job.y,palette,vram,sc.bg_lines[count],job.survivor_center_width,job.survivor_gap)
+            :HudGapLine{};
+        ++count;
+    }
+    render_obj_line(u,0,job.y,sc.obj.data(),256,oam,palette,vram,sc.obj_window.data(),0,job.survivor_center_width);
+    const Pixel backdrop{rgb6(view16(palette,0)),0x20u,0,4,5,true};
+    const NdsGpu2dWindowState windows{u.dispcnt,u.win};
+    auto select=[&](unsigned x,unsigned out_width,const Pixel* objects,const uint8_t* object_window,bool wide,uint32_t* dst) {
+        const int extra=(int(out_width)-256)/2;
+        int hud_x=int(x);
+        if(wide)hud_x=nds_gpu2d_adaptive_hud_x(x,out_width,job.survivor_anchor,job.survivor_center_width);
+        const uint8_t wx=wide?nds_gpu2d_adaptive_window_x(x,extra,hud_x):uint8_t(x);
+        const uint8_t mask=nds_gpu2d_window_mask(windows,wx,uint8_t(job.y),object_window[x]!=0);
+        int bg_x=hud_x,gap_side=-1;
+        if(wide&&job.survivor_gap_fill) {
+            bg_x=nds_gpu2d_adaptive_hud_x(x,out_width,job.survivor_anchor,job.survivor_center_width,true,job.survivor_gap.source[0],job.survivor_gap.source[1]);
+            if(hud_x<0)gap_side=nds_gpu2d_adaptive_hud_gap_side(x,out_width,job.survivor_anchor,job.survivor_center_width);
+        }
+        Pixel top=backdrop,below=backdrop;
+        auto push=[&](const Pixel& p){
+            auto ahead=[](const Pixel& a,const Pixel& b){return a.priority<b.priority||(a.priority==b.priority&&a.order<b.order);};
+            if(ahead(p,top)){below=top;top=p;}else if(ahead(p,below))below=p;
+        };
+        const bool preserve=wide&&hud_x<0&&objects[x].valid&&(mask&0x10u);
+        if(bg_x>=0&&bg_x<256&&!preserve)for(unsigned i=0;i<count;++i) {
+            const auto& bg=sc.bg_lines[i];
+            const uint16_t color=gap_side>=0&&sc.gap_lines[i].flat[gap_side]?sc.gap_lines[i].color[gap_side]:bg.color[bg_x];
+            if((color&0x8000u)&&(mask&(1u<<bgs[i])))push(Pixel{rgb6(color&0x7FFFu),bg.target,0,bg.prio,bg.order,true});
+        }
+        if(objects[x].valid&&(mask&0x10u))push(objects[x]);
+        dst[0]=top.color;dst[1]=hd_meta(top,mask);dst[2]=below.color;dst[3]=hd_meta(below,mask);
+        // This is only a 2D base for rows requiring the GPU's final blend.
+        // Authoritative native observations resolve the separate native plane.
+        if(!wide)g_fb[job.buffer][job.screen[0]][job.y*256+x]=to_rgb32(top.color);
+    };
+    auto* native=frame.native_layers.data()+job.y*NativeWidth*4;
+    for(unsigned x=0;x<256;++x)select(x,256,sc.obj.data(),sc.obj_window.data(),false,native+x*4);
+    auto* wide=frame.wide_layers.data()+job.y*MaxWidth*4;
+    std::fill_n(wide,MaxWidth*4,0u);
+    if(center) {
+        const unsigned extra=(width-256)/2;
+        for(unsigned x=0;x<width;++x){wide[x*4+1]=0x40u;wide[x*4+3]=0x40u;}
+        std::copy_n(native,NativeWidth*4,wide+extra*4);
+    } else if(width==256)std::copy_n(native,NativeWidth*4,wide);
+    else {
+        render_obj_line(u,0,job.y,sc.survivor_obj.data(),width,oam,palette,vram,sc.survivor_window.data(),job.survivor_anchor,job.survivor_center_width);
+        for(unsigned x=0;x<width;++x)select(x,width,sc.survivor_obj.data(),sc.survivor_window.data(),true,wide+x*4);
+    }
+}
+
 void render_engine_line(LineJob& job, int engine, LineScratch& sc) {
     const Unit& u = job.unit[engine];
     const int y = job.y;
@@ -1918,6 +2119,9 @@ void render_engine_line(LineJob& job, int engine, LineScratch& sc) {
     const uint32_t capw = engine == 0 ? job.capw : 0u;
     const bool cap = engine == 0 && job.cap;
     const bool bg0_3d = engine == 0 && job.bg0_3d;
+    if(engine==0&&job.survivors&&(g_survivors[job.buffer].row(y)[nds_survivors::Flags]&nds_survivors::Needs3D)) {
+        render_survivor_line(job,sc);return;
+    }
 
     const bool capture_layers = (g_layer_capture & (1u << engine)) != 0u;
     if (capture_layers || line_general_path(u, engine, bg0_3d, cap)) {
@@ -1959,12 +2163,17 @@ void render_engine_line(LineJob& job, int engine, LineScratch& sc) {
             // and the guest-read fence there drains the pool -- including
             // the job this worker is inside, so it would wait on itself.
             const uint32_t bank=(u.dispcnt>>18)&3u;
-            const uint16_t* const src = nds_vram_lcdc_mapped(bank)
-                ? reinterpret_cast<const uint16_t*>(nds_vram_bank_data(bank)) +
-                      y * 256
-                : nullptr;
-            for(int x=0;x<256;++x)
-                dst[x]=to_rgb32(bright(src ? rgb6(src[x]) : rgb6(0u)));
+            // Guest writes/remaps fence this bank, and submit_line drains older
+            // captures before publishing a line that reads their destination.
+            // A worker must not call nds_video_read: its guest capture fence
+            // would wait for this very job. Read the stable physical view once.
+            const uint8_t* source=nds_vram_lcdc_mapped(bank)
+                ? nds_vram_bank_data(bank)+(y*256u)*2u : nullptr;
+            for(int x=0;x<256;++x){
+                const uint16_t c=source
+                    ? uint16_t(source[x*2u]) | (uint16_t(source[x*2u+1u])<<8) : 0;
+                dst[x]=to_rgb32(bright(rgb6(c)));
+            }
         } else {
             // Main-memory display FIFO: the feed (0x04000068 + DMA mode 4)
             // is not implemented; an unfed FIFO displays black.
@@ -2264,6 +2473,16 @@ void latch_line(int y, LineJob& job) {
     }
     job.engine_active[0] = !g_direct_frame_active;
     job.engine_active[1] = true;
+    job.direct_pixels = nullptr;
+    job.direct_params = nullptr;
+    job.survivors = false;
+    if (g_direct_frame_active && g_direct_current_frame.raster_params) {
+        job.direct_width = g_direct_current_frame.width;
+        job.direct_pixels = g_direct_object_frame[g_direct_object_write].data() +
+            static_cast<size_t>(y) * job.direct_width;
+        job.direct_params = g_direct_raster_params[g_direct_object_write].data() + y * 4;
+        job.direct_powered = enabled(0);
+    }
 
     // DISPCAPCNT latches at the top of the frame; setting the enable bit
     // mid-frame does not capture until the next frame. melonDS's arm skips
@@ -2285,8 +2504,59 @@ void latch_line(int y, LineJob& job) {
         job.capw = kCapW[size];
         job.cap = y < kCapH[size];
     }
+    // The optional presentation path must not suppress a newly latched
+    // guest capture. Its canonical CPU capture source remains authoritative.
+    job.direct_fallback = job.direct_pixels &&
+        (!job.palette[0] || !job.oam[0] || !job.vram[0] ||
+         !job.direct_powered || job.screen[0] != 0u || job.cap ||
+         ((job.unit[0].dispcnt >> 16) & 3u) != 1u ||
+         (job.unit[0].dispcnt & 0x108u) != 0x108u ||
+         (job.unit[0].dispcnt & 0xE00u) != 0u);
+    if (job.direct_fallback) {
+        job.engine_active[0] = true;
+        g_window_direct_unsupported_lines.fetch_add(1, std::memory_order_relaxed);
+        // Eligibility is a frame-start hint. A later mode/layer/route change
+        // must still consume the current GPU frame, never the last CPU copy.
+        nds_gpu3d_sync_display_frame();
+    }
     job.bg0_3d = (job.unit[0].dispcnt & 0x8u) != 0 &&
                  (job.unit[0].dispcnt & 0x100u) != 0;
+    if(g_survivors_enabled&&y==0) {
+        if(g_survivor_collecting[job.buffer]&&g_survivors[job.buffer].lines)
+            nds_gpu2d_memory_fence(NDS_GPU2D_FENCE_FRAME);
+        begin_survivors(job.buffer);
+    }
+    if(g_survivors_enabled&&g_survivor_collecting[job.buffer]) {
+        using namespace nds_survivors;
+        auto& frame=g_survivors[job.buffer];
+        frame.capture=frame.capture||job.cap||job.unit[0].capture_latch;
+        job.survivors=!frame.capture;
+        job.survivor_anchor=g_adaptive_hud_anchor;
+        job.survivor_gap_fill=g_adaptive_hud_gap_fill;
+        job.survivor_center_width=g_adaptive_hud_center_width;
+        job.survivor_gap=g_adaptive_hud_gap;
+        auto* row=frame.row(y);const Unit& u=job.unit[0];
+        const unsigned width=g_survivor_widths[job.screen[0]];
+        const bool needs=!line_forceblank(job,0)&&((u.dispcnt>>16)&3u)==1u&&job.bg0_3d;
+        bool center=width==256||g_adaptive_center_native||nds_gpu3d_render_xpos()!=0||
+            nds_title_patches_mph_adaptive_centered_native()||
+            (g_adaptive_center_max_polygons&&nds_gpu3d_render_polygon_count()<=g_adaptive_center_max_polygons&&
+             !nds_gpu3d_projection_has_perspective());
+        for(int bg=1;bg<4;++bg)if((u.dispcnt&(0x100u<<bg))&&bg_kind(u,bg)!=BgKind::Text)center=true;
+        row[Bldcnt]=u.bldcnt;row[MasterBright]=u.master_bright;
+        row[Eva]=u.eva;row[Evb]=u.evb;row[Evy]=u.evy;row[Priority3D]=u.bgcnt[0]&3u;
+        row[RenderX]=nds_gpu3d_render_xpos();row[Screen]=job.screen[0];row[LayerWidth]=width;
+        row[SourceWidth]=nds_gpu3d_output_width();
+        row[Flags]=(needs?Needs3D:0u)|(nds_gpu3d_display_visible()?Visible3D:0u)|
+            (center?CenterNative:0u)|(!center&&width>256&&g_adaptive_skybox_fill?SkyboxFill:0u);
+        if(needs&&!frame.capture&&!(u.dispcnt&0xE00u)) {
+            row[Flags]|=CompactObj;
+            row[Backdrop]=rgb6(view16(job.palette[0],0));
+        }
+        if(needs&&!frame.capture)frame.needs_gpu[job.screen[0]]=true;
+        frame.widths[job.screen[0]]=std::max<uint16_t>(frame.widths[job.screen[0]],width);
+        frame.lines=std::max<uint16_t>(frame.lines,y+1);
+    }
 
     // The 3D line and the wide-3D snapshot are pulled here, in scanline order,
     // under exactly the condition the inline render used: GPU3D::GetLine writes
@@ -2294,9 +2564,19 @@ void latch_line(int y, LineJob& job) {
     // scanline-semaphore tokens, so no other thread may call it.
     const bool engine_a_renders =
         job.engine_active[0] && !line_forceblank(job, 0);
-    if (engine_a_renders &&
+    if (!job.survivors && engine_a_renders &&
         line_general_path(job.unit[0], 0, job.bg0_3d, job.cap)) {
-        const uint32_t* const line3d = nds_gpu3d_line(y);
+        const bool capture_uses_3d = job.cap &&
+            ((job.unit[0].capture >> 29) & 3u) != 1u &&
+            ((job.unit[0].capture & (1u << 24)) || job.bg0_3d);
+        if(g_survivors_enabled&&g_survivors[job.buffer].capture)
+            // Capture may latch after the last raster submission. Its CPU
+            // compositor must observe that image even though ordinary display
+            // deliberately did not schedule a readback. Subsequent rows reuse
+            // the completed copy through the existing synchronization helper.
+            nds_gpu3d_sync_display_frame();
+        const uint32_t* const line3d = capture_uses_3d
+            ? nds_gpu3d_capture_line(y) : nds_gpu3d_line(y);
         if (line3d) {
             std::copy_n(line3d, 256, job.line3d_storage.data());
             job.line3d = job.line3d_storage.data();
@@ -2338,16 +2618,68 @@ void latch_line(int y, LineJob& job) {
     }
 }
 
+void render_direct_window_line(const LineJob& job) {
+    if (job.direct_fallback) return;
+    const Unit& u = job.unit[0];
+    const bool views = job.palette[0] && job.oam[0] && job.vram[0];
+    if (!views) {
+        std::fill_n(job.direct_pixels, job.direct_width, 0x4040u);
+        std::fill_n(job.direct_params, 4, 0u);
+        return;
+    }
+    std::array<Pixel, kMaxAdaptiveWidth> obj{};
+    std::array<uint8_t, kMaxAdaptiveWidth> obj_window{};
+    render_obj_line(u, 0, job.y, obj.data(), job.direct_width,
+        job.oam[0], job.palette[0], *job.vram[0], obj_window.data());
+    const NdsGpu2dWindowState windows{u.dispcnt, u.win};
+    const int extra = (job.direct_width - 256) / 2;
+    const bool blank = (u.dispcnt & 0x80u) != 0u;
+    for (int x = 0; x < job.direct_width; ++x) {
+        const int hud_x = nds_gpu2d_adaptive_hud_x(x, job.direct_width,
+            g_adaptive_hud_anchor, g_adaptive_hud_center_width);
+        const uint8_t mask = nds_gpu2d_window_mask(windows,
+            nds_gpu2d_adaptive_window_x(x, extra, hud_x),
+            static_cast<uint8_t>(job.y), obj_window[x] != 0u);
+        const auto& p = obj[x];
+        job.direct_pixels[x] = blank
+            ? nds_gpu2d_pack_direct_pixel(0x003F3F3Fu, 0, 0, true, 0x10u)
+            : nds_gpu2d_pack_direct_pixel(p.color, p.priority, p.alpha, p.valid, mask);
+    }
+    job.direct_params[0] = rgb6(view16(job.palette[0], 0));
+    job.direct_params[1] = blank ? 0u :
+        uint32_t(u.bldcnt) | (uint32_t(u.master_bright) << 16);
+    job.direct_params[2] = uint32_t(u.eva) | (uint32_t(u.evb) << 8) |
+        (uint32_t(u.evy) << 16) | (uint32_t(u.bgcnt[0] & 3u) << 24);
+    job.direct_params[3] = u.bgx[0] & 0x1FFu;
+}
+
+void render_direct_fallback_line(const LineJob& job) {
+    if (!job.direct_fallback) return;
+    // Both engines have completed, so this is the physical top LCD even if
+    // POWCNT changed its routing mid-frame. Reuse the normal native fallback
+    // presentation, centered in the wide surface. The shader bypasses all
+    // blending/brightness for this already composed BGRA8 row.
+    std::fill_n(job.direct_pixels, job.direct_width, 0xFF000000u);
+    std::copy_n(g_fb[job.buffer][0].data() + job.y * 256, 256,
+                job.direct_pixels + (job.direct_width - 256) / 2);
+    std::fill_n(job.direct_params, 4, 0u);
+    job.direct_params[3] = 0x80000000u;
+}
+
 void render_line_job(LineJob& job, LineScratch& sc) {
     if (!profiling()) {
+        if (job.direct_pixels) render_direct_window_line(job);
         if (job.engine_active[0]) render_engine_line(job, 0, sc);
         if (job.engine_active[1]) render_engine_line(job, 1, sc);
+        render_direct_fallback_line(job);
         return;
     }
     const auto start = std::chrono::steady_clock::now();
+    if (job.direct_pixels) render_direct_window_line(job);
     if (job.engine_active[0]) render_engine_line(job, 0, sc);
     const auto middle = std::chrono::steady_clock::now();
     if (job.engine_active[1]) render_engine_line(job, 1, sc);
+    render_direct_fallback_line(job);
     const auto finish = std::chrono::steady_clock::now();
     sc.render_ns += ns_since(start, finish);
     const uint64_t engine_a_ns = ns_since(start, middle);
@@ -2663,8 +2995,34 @@ void band_pool_reset_stats();
 
 } // namespace
 
+void nds_gpu2d_set_survivors(bool enabled) {
+    if(g_survivors_enabled==enabled)return;
+    drain_pool(NDS_GPU2D_FENCE_FRAME);invalidate_survivors();g_survivors_enabled=enabled;
+    if(enabled){g_direct_frame_active=g_direct_present_frame_active=false;g_direct_current_frame={};g_direct_present_frame={};}
+}
+bool nds_gpu2d_survivors_enabled(){return g_survivors_enabled;}
+void nds_gpu2d_set_survivor_widths(uint16_t top,uint16_t bottom) {
+    g_survivor_widths={std::clamp<uint16_t>(top,256,nds_survivors::MaxWidth),std::clamp<uint16_t>(bottom,256,nds_survivors::MaxWidth)};
+}
+const nds_survivors::Frame* nds_gpu2d_survivor_current() {
+    drain_pool(NDS_GPU2D_FENCE_PRESENT);
+    const auto& frame=g_survivors[g_front];
+    return g_survivors_enabled&&frame.lines==192&&!g_survivor_collecting[g_front]?&frame:nullptr;
+}
+const nds_survivors::Frame* nds_gpu2d_survivor_pending() {
+    return g_survivors_enabled&&g_survivor_pending>=0?&g_survivors[g_survivor_pending]:nullptr;
+}
+const nds_survivors::Frame* nds_gpu2d_survivor_building() {
+    const unsigned back=g_front^1;const auto& frame=g_survivors[back];
+    return g_survivors_enabled&&g_survivor_collecting[back]&&frame.lines>0&&frame.lines<192?&frame:nullptr;
+}
+
 void nds_gpu2d_reset(){
     drain_pool(NDS_GPU2D_FENCE_FRAME);
+    invalidate_survivors();
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    nds_survivor_host_invalidate();
+#endif
     g_unit={};
     g_front = 0;
     g_hdcap_worker.wait();
@@ -2685,6 +3043,7 @@ void nds_gpu2d_reset(){
     g_no_effect_lines[0] = g_no_effect_lines[1] = 0;
     g_render_scanlines = 0;
     g_direct_frames = 0;
+    g_window_direct_unsupported_lines.store(0, std::memory_order_relaxed);
     g_direct_overlay_ns = 0;
     std::fill_n(g_direct_class_frames,
                 NDS_GPU2D_DIRECT_CLASS_COUNT, 0u);
@@ -2723,17 +3082,66 @@ void nds_gpu2d_reset(){
     for (auto& frame : g_direct_object_frame) frame.fill(0u);
 }
 void nds_gpu2d_stop(){
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    // A completed handoff packet can still borrow the previous frame while
+    // ARM7 requests power-off. Join services this request after presentation,
+    // before invalidating either metadata slot or its native base image.
+    if(nds_cpu_render_on_worker()) {
+        nds_cpu_render_main([] { nds_gpu2d_stop(); });return;
+    }
+#endif
     drain_pool(NDS_GPU2D_FENCE_FRAME);
+    invalidate_survivors();
     for (auto& buffers : g_fb)
         for (auto& frame : buffers)
             frame.fill(0u);
 }
 uint32_t nds_gpu2d_read(uint32_t addr,uint32_t width){const int e=(addr&0x1000u)?1:0;return reg_read(g_unit[e],addr&0xFFFu,width);}
-void nds_gpu2d_write(uint32_t addr,uint32_t value,uint32_t width){
-    const int e=(addr&0x1000u)?1:0;Unit&u=g_unit[e];const uint32_t off=addr&0xFFFu;
+namespace {
+std::array<NdsGpu2dRegChange, NDS_GPU2D_REG_CHANGE_RING> g_reg_changes{};
+uint64_t g_reg_change_total = 0;
+
+void apply_reg_write(Unit& u, int e, uint32_t off, uint32_t value,
+                     uint32_t width) {
     if(width==4){if(off==0){u.dispcnt=value;if(e)u.dispcnt&=0xC0B1FFF7u;return;}if(off==0x64){u.capture=value&0xEF3F1F1Fu;return;}reg_write16(u,e,off,value);reg_write16(u,e,off+2,value>>16);return;}
     if(width==2){reg_write16(u,e,off,value);return;}
     reg_write8(u, e, off, static_cast<uint8_t>(value));
+}
+}  // namespace
+
+uint64_t nds_gpu2d_reg_change_total() { return g_reg_change_total; }
+
+uint32_t nds_gpu2d_reg_changes(uint64_t from_seq, uint32_t max,
+                               NdsGpu2dRegChange* out) {
+    if (!out || max == 0u) return 0u;
+    const uint64_t total = g_reg_change_total;
+    const uint64_t oldest = total > NDS_GPU2D_REG_CHANGE_RING
+        ? total - NDS_GPU2D_REG_CHANGE_RING : 0u;
+    uint32_t count = 0;
+    for (uint64_t seq = std::max(from_seq, oldest);
+         seq < total && count < max; ++seq)
+        out[count++] = g_reg_changes[seq % NDS_GPU2D_REG_CHANGE_RING];
+    return count;
+}
+
+void nds_gpu2d_write(uint32_t addr,uint32_t value,uint32_t width){
+    const int e=(addr&0x1000u)?1:0;Unit&u=g_unit[e];const uint32_t off=addr&0xFFFu;
+    // Compare the whole latched unit image so the change ring covers every
+    // register, including write-only scroll and the 3D render X position's
+    // engine-side copy, without duplicating the decoder below.
+    unsigned char before[sizeof(Unit)];
+    std::memcpy(before, &u, sizeof(Unit));
+    apply_reg_write(u, e, off, value, width);
+    if (std::memcmp(before, &u, sizeof(Unit)) == 0) return;
+    NdsGpu2dRegChange& c =
+        g_reg_changes[g_reg_change_total % NDS_GPU2D_REG_CHANGE_RING];
+    c.seq = g_reg_change_total++;
+    c.frame = nds_io_display_frame();
+    c.line = nds_io_vcount();
+    c.offset = static_cast<uint16_t>(off);
+    c.engine = static_cast<uint8_t>(e);
+    c.width = static_cast<uint8_t>(width);
+    c.value = value;
 }
 std::atomic<uint32_t> nds_gpu2d_jobs_outstanding{0};
 std::atomic<uint32_t> nds_gpu2d_staged_captures{0};
@@ -2790,6 +3198,9 @@ bool gpu2d_savestate_export(NdsGpu2dSaveState* out) {
     out->front = static_cast<uint8_t>(g_front);
     out->frame_capture_active = g_frame_capture_active ? 1u : 0u;
     out->present_capture_active = g_present_capture_active ? 1u : 0u;
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    if(!nds_survivor_host_snapshot(out))return false;
+#endif
     return true;
 }
 
@@ -2818,6 +3229,10 @@ bool gpu2d_savestate_import(const NdsGpu2dSaveState& in,
                             std::string* error) {
     if (!gpu2d_savestate_validate(in, error)) return false;
     drain_pool(NDS_GPU2D_FENCE_FRAME);
+    invalidate_survivors();
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    nds_survivor_host_invalidate();
+#endif
     g_unit[0] = import_unit(in.unit[0]);
     g_unit[1] = import_unit(in.unit[1]);
     size_t pos = 0;
@@ -2895,6 +3310,16 @@ void prepare_direct_frame() {
     g_direct_object_write ^= 1u;
     AdaptiveFrame& object_frame =
         g_direct_object_frame[g_direct_object_write];
+    if (g_direct_windows_enabled) {
+        // Each worker emits only its own scanline from the same immutable
+        // register/memory latch used by native rendering. No frame-wide
+        // assumption about windows, palette, OAM or blend registers is made.
+        g_direct_current_frame.object_pixels = object_frame.data();
+        g_direct_current_frame.raster_params =
+            g_direct_raster_params[g_direct_object_write].data();
+        g_direct_current_frame.width = static_cast<uint16_t>(output_width);
+        return;
+    }
     std::array<Pixel, kMaxAdaptiveWidth> obj{};
     for (int y = 0; y < 192; ++y) {
         render_obj_line(u, 0, y, obj.data(), output_width,
@@ -2957,7 +3382,7 @@ void nds_gpu2d_start_frame(){
     g_direct_extra_bg_mask = static_cast<uint8_t>(
         (g_unit[0].dispcnt >> 9u) & 7u);
     g_direct_frame_active =
-        g_direct_frame_class == NDS_GPU2D_DIRECT_SUPPORTED;
+        !g_survivors_enabled && g_direct_frame_class == NDS_GPU2D_DIRECT_SUPPORTED;
     g_frame_capture_active =
         (g_unit[0].capture & 0x80000000u) != 0u ||
         g_unit[0].capture_latch;
@@ -2990,7 +3415,13 @@ void nds_gpu2d_finish_frame(){
     g_front ^= 1;
 }
 void nds_gpu2d_vblank(){
-    drain_pool(NDS_GPU2D_FENCE_FRAME);
+    const unsigned back=g_front^1;
+    const bool recording=g_survivors_enabled&&g_survivor_collecting[back];
+    if(!recording||g_survivors[back].capture)drain_pool(NDS_GPU2D_FENCE_FRAME);
+    if(recording) {
+        g_survivor_collecting[back]=false;
+        g_survivor_pending=g_survivors[back].lines==192?int(back):-1;
+    }
     // Lines rendered into the back buffer; finish_frame publishes it at the
     // next frame boundary, after VCount 215 has started the next 3D frame,
     // so the hi-res 3D this frame consumed is only still in hand here.
@@ -3018,6 +3449,10 @@ void nds_gpu2d_vblank(){
 }
 const uint32_t* nds_gpu2d_framebuffer(int screen){
     drain_pool(NDS_GPU2D_FENCE_PRESENT);
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    if(nds_survivor_host_enabled())
+        if(const auto* image=nds_survivor_host_observe(screen,false,nullptr))return image;
+#endif
     return g_fb[g_front][screen & 1].data();
 }
 void nds_gpu2d_set_layer_capture(uint8_t engines) {
@@ -3072,6 +3507,10 @@ void nds_gpu2d_set_direct_present(bool enabled) {
     }
 }
 
+void nds_gpu2d_set_direct_windows(bool enabled) {
+    g_direct_windows_enabled = enabled;
+}
+
 bool nds_gpu2d_direct_frame_active() {
     return g_direct_frame_active;
 }
@@ -3094,8 +3533,8 @@ bool nds_gpu2d_requires_3d_readback() {
     if ((unit.capture & 0x80000000u) != 0u || unit.capture_latch ||
         g_frame_capture_active)
         return true;
-    return !g_direct_frame_active &&
-           !nds_gpu3d_display_readback_latency();
+    if(g_survivors_enabled)return false;
+    return !g_direct_frame_active;
 }
 
 void nds_gpu2d_force_cpu_frames(uint32_t frames) {
@@ -3112,10 +3551,22 @@ bool nds_gpu2d_direct_frame(NdsGpu2dDirectFrame* out) {
 }
 
 void nds_gpu2d_set_adaptive_hud_anchor(bool enabled,
-                                       uint16_t center_width) {
+                                       uint16_t center_width, bool fill_gaps) {
     g_adaptive_hud_anchor = enabled;
+    g_adaptive_hud_gap_fill = enabled && fill_gaps;
     g_adaptive_hud_center_width =
         std::clamp<int>(center_width, 8, 256);
+}
+
+void nds_gpu2d_set_adaptive_hud_gap(const NdsGpu2dHudGap& gap) {
+    drain_pool(NDS_GPU2D_FENCE_FRAME);
+    g_adaptive_hud_gap = {};
+    for (int side = 0; side < 2; ++side)
+        if (gap.source[side] >= 0 && gap.source[side] < 256)
+            g_adaptive_hud_gap.source[side] = gap.source[side];
+    for (int bg = 0; bg < 4; ++bg)
+        if (gap.scroll_x[bg] >= 0 && gap.scroll_x[bg] < 512)
+            g_adaptive_hud_gap.scroll_x[bg] = gap.scroll_x[bg];
 }
 
 void nds_gpu2d_set_adaptive_center_native(bool enabled) {
@@ -3143,6 +3594,7 @@ struct AdaptiveScratch {
     std::array<int16_t, kMaxAdaptiveWidth> black_run{};
     std::array<uint32_t, kMaxAdaptiveWidth> repaired_3d{};
     std::array<BgLine, 3> hud_bg_lines{};
+    std::array<HudGapLine, 3> hud_gap_lines{};
 };
 
 // Loop-invariant state for one adaptive frame. Snapshotted on the calling
@@ -3162,8 +3614,12 @@ struct AdaptiveCtx {
     NdsGpu2dWindowState window_state{};
     int hud_bgs[3]{};
     size_t hud_bg_count = 0;
+    NdsGpu2dHudGap hud_gap{};
     bool snapshot_matches = false;
     bool emit_hd = false;
+    // Native-aspect HD returns the canonical scanline framebuffer, so only
+    // the survivor layers are consumed; the adaptive RGB image is discarded.
+    bool metadata_only = false;
     uint32_t front = 0;
 };
 
@@ -3194,13 +3650,20 @@ void composite_adaptive_line(const AdaptiveCtx& c, int y,
     auto& black_run = sc.black_run;
     auto& repaired_3d = sc.repaired_3d;
     auto& hud_bg_lines = sc.hud_bg_lines;
+    auto& hud_gap_lines = sc.hud_gap_lines;
     (void)extra;
     render_obj_line(u, 0, y, obj.data(), output_width,
                     oam, palette, *vram, obj_window.data());
-    for (size_t i = 0; i < hud_bg_count; ++i)
+    for (size_t i = 0; i < hud_bg_count; ++i) {
         decode_bg_line(u, 0, hud_bgs[i], y, palette, *vram,
                        hud_bg_lines[i]);
-    const uint32_t* const line3d = snapshot_matches
+        hud_gap_lines[i] = g_adaptive_hud_gap_fill
+            ? adaptive_hud_gap_line(u, 0, hud_bgs[i], y, palette, *vram,
+                                    hud_bg_lines[i],
+                                    g_adaptive_hud_center_width, c.hud_gap)
+            : HudGapLine{};
+    }
+    const uint32_t* const line3d = c.metadata_only ? nullptr : snapshot_matches
         ? g_wide_3d_frame[c.front].data() +
               static_cast<size_t>(y) * output_width
         : nds_gpu3d_wide_line(y);
@@ -3320,9 +3783,27 @@ void composite_adaptive_line(const AdaptiveCtx& c, int y,
         const uint8_t window_mask = nds_gpu2d_window_mask(
             window_state, window_x, static_cast<uint8_t>(y),
             obj_window[x] != 0u);
-        if (hud_x >= 0) {
+        const int bg_hud_x = g_adaptive_hud_gap_fill
+            ? nds_gpu2d_adaptive_hud_x(x, output_width, g_adaptive_hud_anchor,
+                                      g_adaptive_hud_center_width, true,
+                                      c.hud_gap.source[0], c.hud_gap.source[1])
+            : hud_x;
+        const int gap_side = hud_x < 0 && g_adaptive_hud_gap_fill
+            ? nds_gpu2d_adaptive_hud_gap_side(x, output_width,
+                                              g_adaptive_hud_anchor,
+                                              g_adaptive_hud_center_width)
+            : -1;
+        // Authored OBJ panels can cross the edge of an anchored band. Keep
+        // their original stack in those pixels instead of covering them with
+        // a newly introduced, higher-priority decorative BG seam.
+        const bool preserve_obj = hud_x < 0 && obj[x].valid &&
+                                  (window_mask & 0x10u);
+        if (bg_hud_x >= 0 && !preserve_obj) {
             for (size_t i = 0; i < hud_bg_count; ++i) {
-                const uint16_t c = hud_bg_lines[i].color[hud_x];
+                const uint16_t c =
+                    gap_side >= 0 && hud_gap_lines[i].flat[gap_side]
+                        ? hud_gap_lines[i].color[gap_side]
+                        : hud_bg_lines[i].color[bg_hud_x];
                 if (!(c & 0x8000u) ||
                     !(window_mask & (1u << hud_bgs[i])))
                     continue;
@@ -3336,12 +3817,15 @@ void composite_adaptive_line(const AdaptiveCtx& c, int y,
         if (emit_hd) {
             const size_t o = (static_cast<size_t>(y) * output_width + x)
                              * 2u;
-            const bool effects_enabled = (window_mask & 0x20u) != 0u;
             g_hd_top_pixels[o] = top.color;
-            g_hd_top_pixels[o + 1] = hd_meta(top, effects_enabled);
+            g_hd_top_pixels[o + 1] = hd_meta(top, window_mask);
             g_hd_below_pixels[o] = below.color;
-            g_hd_below_pixels[o + 1] = hd_meta(below, effects_enabled);
+            g_hd_below_pixels[o + 1] = hd_meta(below, window_mask);
         }
+        // The native-width caller returns its separate canonical framebuffer
+        // even if enhanced presentation rejects this frame. Do not complete an
+        // adaptive RGB image that neither success nor fallback will consume.
+        if (c.metadata_only) continue;
         const uint32_t c3 = composited_3d[x];
         const uint8_t a3 =
             static_cast<uint8_t>((c3 >> 24) & 0x1Fu);
@@ -3527,6 +4011,10 @@ void composite_adaptive_frame(const AdaptiveCtx& ctx) {
 }  // namespace
 
 const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    if(nds_survivor_host_enabled())
+        if(const auto* image=nds_survivor_host_observe(screen,true,width))return image;
+#endif
     drain_pool(NDS_GPU2D_FENCE_PRESENT);
     const uint32_t* native = nds_gpu2d_framebuffer(screen);
     const bool engine_a_on_top = (nds_powercontrol9() & 0x8000u) != 0;
@@ -3538,16 +4026,19 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
     // the flag the engine-A call just set, silently disabling HD entirely.
     if (engine == 0) g_hd_frame_valid = false;
     const int output_width = nds_gpu3d_output_width();
-    if (output_width <= 256) {
+    if (output_width < 256 || (output_width == 256 && !g_hd_emit_enabled)) {
         if (width) *width = 256;
         return native;
     }
 
     AdaptiveFrame& adaptive = g_adaptive_frame[screen & 1];
     if (width) *width = static_cast<uint16_t>(output_width);
-    std::fill_n(adaptive.data(),
-                static_cast<size_t>(output_width) * 192u,
-                0xFF000000u);
+    // At native width every fallback copies or returns the complete native
+    // framebuffer, while HD needs only the separate survivor-layer surfaces.
+    if (output_width != 256)
+        std::fill_n(adaptive.data(),
+                    static_cast<size_t>(output_width) * 192u,
+                    0xFF000000u);
     const int extra = (output_width - 256) / 2;
     // Native-width composite centred in the adaptive window. Every reason is
     // counted so a pillarboxed title can be diagnosed from the live counters
@@ -3593,12 +4084,9 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
     // through the native edge-column mapping, the OBJ window from its own
     // wide-rasterized coverage). Titles such as Mario Kart DS race with
     // Win0/Win1/OBJ-window enabled on every frame, and treating that as
-    // unsupported pillarboxes them. What windows DO gate is the HD surface
-    // emission below: the accelerated presenter reinserts the 3D layer itself
-    // and cannot honour a mask that removes BG0, so it stands down for those
-    // scenes and the CPU composite is presented instead.
-    const bool windows_support_hd =
-        nds_gpu2d_windows_support_hd(window_state);
+    // unsupported pillarboxes them. The HD metadata carries BG0 visibility
+    // per pixel as well
+    // as effects permission, so those masks can be preserved on the GPU.
     NdsGpu2dAdaptiveFallback reject = NDS_GPU2D_ADAPTIVE_WIDE;
     if (!palette || !oam || !vram)
         reject = NDS_GPU2D_ADAPTIVE_RENDERER_VIEW;
@@ -3643,8 +4131,7 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
     // surfaces would be applied to the wrong window. The direct path rejects
     // that case as SCREEN_ROUTE for the same reason.
     const bool emit_hd =
-        g_hd_emit_enabled && !g_adaptive_skybox_fill && screen == 0 &&
-        windows_support_hd;
+        g_hd_emit_enabled && !g_adaptive_skybox_fill && screen == 0;
     if (emit_hd) {
         const size_t needed =
             static_cast<size_t>(output_width) * 192u * 2u;
@@ -3670,8 +4157,10 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
     ctx.hud_bgs[1] = hud_bgs[1];
     ctx.hud_bgs[2] = hud_bgs[2];
     ctx.hud_bg_count = hud_bg_count;
+    ctx.hud_gap = g_adaptive_hud_gap;
     ctx.snapshot_matches = snapshot_matches;
     ctx.emit_hd = emit_hd;
+    ctx.metadata_only = emit_hd && output_width == 256;
     ctx.front = g_front;
     composite_adaptive_frame(ctx);
     if (emit_hd) {
@@ -3689,7 +4178,9 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
         g_hd_frame_valid = true;
         ++g_hd_frames;
     }
-    return adaptive.data();
+    // At native aspect this pass only prepares the HD layer descriptors.
+    // Preserve the actual scanline-rendered native image for any fallback.
+    return output_width == 256 ? native : adaptive.data();
 }
 
 void nds_gpu2d_invalidate_hd_frame() {
@@ -3743,6 +4234,7 @@ bool nds_gpu2d_hd_frame(NdsGpu2dHdFrame* out) {
     ++g_hd_presented;
     return true;
 }
+void nds_gpu2d_note_owned_hd_presented() { ++g_hd_presented; }
 void nds_gpu2d_profile(NdsGpu2dProfile* out) {
     drain_pool(NDS_GPU2D_FENCE_PRESENT);
     if (!out) return;
@@ -3755,6 +4247,8 @@ void nds_gpu2d_profile(NdsGpu2dProfile* out) {
     out->no_effect_lines[1] = g_no_effect_lines[1];
     out->scanlines = g_render_scanlines;
     out->direct_frames = g_direct_frames;
+    out->window_direct_unsupported_lines =
+        g_window_direct_unsupported_lines.load(std::memory_order_relaxed);
     out->hd_frames = g_hd_frames;
     out->hd_presented = g_hd_presented;
     out->direct_overlay_ns = g_direct_overlay_ns;

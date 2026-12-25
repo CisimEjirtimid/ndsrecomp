@@ -14,18 +14,24 @@ uint8_t  g_cur = NDS_EMU_NONE;
 uint64_t g_last = 0;
 
 uint64_t g_bus_gate = 0;
-uint64_t g_bus_modulus = 1009u;
+uint64_t g_bus_modulus = kNdsLeanDiagnostics ? 0u : 1009u;
 // Seeded to the defaults, not to 0, so a build that somehow reaches a
 // scheduler round before nds_emu_profile_init() still measures rather than
 // silently accumulating nothing -- the same reasoning as dispatch_timing's
 // g_ns_per_tick = 1.0 seed. The env overrides are applied by
 // ensure_configured() at start-up.
-uint64_t g_modulus = 31u;
+uint64_t g_modulus = kNdsLeanDiagnostics ? 0u : 31u;
+bool g_enabled = !kNdsLeanDiagnostics;
 uint64_t g_round_counter = 0;
 
 namespace {
 
 bool g_configured = false;
+#if NDS_DIAGNOSTIC_RINGS || NDS_REVIEW_INTERFACE
+constexpr bool kAllowAggregateProfile = true;
+#else
+constexpr bool kAllowAggregateProfile = false;
+#endif
 
 // NDS_PROFILE_EMU: unset = the default 1-in-31 round sampler; "off"/"0"
 // disables the sampled buckets (the exact ones keep working); "exact"/"every"
@@ -43,8 +49,9 @@ bool g_configured = false;
 // like 1009 it cannot phase-lock to a power-of-two periodicity in round
 // structure (the 64-cycle rendezvous grid, the 1024-cycle SPU deadline).
 uint64_t parse_modulus() {
+    if (!kAllowAggregateProfile) return 0;
     const char* v = std::getenv("NDS_PROFILE_EMU");
-    if (!v || !v[0]) return 31u;
+    if (!v || !v[0]) return kNdsLeanDiagnostics ? 0u : 31u;
     if (std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0) return 0u;
     if (std::strcmp(v, "exact") == 0 || std::strcmp(v, "every") == 0)
         return 1u;
@@ -58,8 +65,9 @@ uint64_t parse_modulus() {
 // NDS_PROFILE_EMU_BUS, same grammar, for the independently-gated bus
 // breakdown. Left at the 1009 house modulus: this gate IS per guest access.
 uint64_t parse_bus_modulus() {
+    if (!kAllowAggregateProfile) return 0;
     const char* v = std::getenv("NDS_PROFILE_EMU_BUS");
-    if (!v || !v[0]) return 1009u;
+    if (!v || !v[0]) return kNdsLeanDiagnostics ? 0u : 1009u;
     if (std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0) return 0u;
     if (std::strcmp(v, "exact") == 0 || std::strcmp(v, "every") == 0)
         return 1u;
@@ -75,7 +83,7 @@ const char* const kBucketNames[NDS_EMU_BUCKET_COUNT] = {
     "spu", "wifi", "rtc", "sysev", "next_event", "ctx_switch",
     "overlay_poll", "sched_other",
     "geometry", "tier3_arm9", "tier3_arm7", "dma_arm9", "dma_arm7",
-    "raster2d", "gpu3d_frame",
+    "raster2d", "gpu3d_frame", "arm7_service",
 };
 
 const char* const kBusNames[NDS_EMU_BUS_PATH_COUNT] = {
@@ -87,12 +95,24 @@ const char* const kBusNames[NDS_EMU_BUS_PATH_COUNT] = {
 void ensure_configured() {
     if (g_configured) return;
     g_configured = true;
+    const char* requested = std::getenv("NDS_PROFILE_EMU");
+    const bool explicitly_requested = requested && requested[0] &&
+        std::strcmp(requested, "off") != 0 && std::strcmp(requested, "0") != 0;
+    // Private optimized review can sample the existing aggregate stage
+    // counters without enabling any development ring or production listener.
+    // Its default is still off; player/release builds cannot opt into it.
+    if (!kAllowAggregateProfile || (!NDS_DIAGNOSTIC_RINGS && !explicitly_requested)) {
+        g_modulus = g_bus_modulus = 0;
+        g_enabled = false;
+        return;
+    }
     // The tick source and its overhead calibration are shared with
     // dispatch_timing; calibrating here as well would measure the same TSC
     // twice and could publish two different ns-per-tick scales for buckets
     // that are meant to be comparable.
     nds_dispatch_timing_init();
     g_modulus = parse_modulus();
+    g_enabled = !kNdsLeanDiagnostics || explicitly_requested;
     g_bus_modulus = parse_bus_modulus();
     g_bus_gate = 0;
 }
@@ -140,7 +160,8 @@ std::string nds_emu_profile_json() {
     nds_emu_profile(&p);
     const double ns_per_tick = nds_dispatch_timing_ns_per_tick();
     char buf[512];
-    std::string out = "{";
+    std::string out = std::string("{\"enabled\":") +
+        (nds_emu_detail::g_enabled ? "true," : "false,");
     std::snprintf(buf, sizeof(buf),
                   "\"modulus\":%llu,\"bus_modulus\":%llu,"
                   "\"ns_per_tick\":%.6f,\"clock_overhead_ticks\":%llu,"

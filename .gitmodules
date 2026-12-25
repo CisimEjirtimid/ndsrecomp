@@ -5,7 +5,27 @@
 	path = external/arm-recomp-core
 	url = https://github.com/CisimEjirtimid/arm-recomp-core.git
 	branch = master
-[submodule "external/recomp-ui"]
-	path = external/recomp-ui
-	url = https://github.com/CisimEjirtimid/recomp-ui.git
-	branch = master
+[submodule "external/recomp-audio-core"]
+	path = external/recomp-audio-core
+	url = https://github.com/mstan/recomp-audio-core.git
+[submodule "external/recomp-persistence-core"]
+	path = external/recomp-persistence-core
+	url = https://github.com/mstan/recomp-persistence-core.git
+[submodule "external/recomp-input-core"]
+	path = external/recomp-input-core
+	url = https://github.com/mstan/recomp-input-core.git
+[submodule "external/recomp-diagnostics-core"]
+	path = external/recomp-diagnostics-core
+	url = https://github.com/mstan/recomp-diagnostics-core.git
+[submodule "third_party/recomp-ui"]
+	path = third_party/recomp-ui
+	url = https://github.com/RetroPortingToolKit/recomp-ui.git
+[submodule "external/recomp-mod-core"]
+	path = external/recomp-mod-core
+	url = https://github.com/mstan/recomp-mod-core.git
+[submodule "external/dynarmic"]
+	path = external/dynarmic
+	url = https://github.com/RetroPortingToolKit/nds-dynarmic.git
+[submodule "external/recomp-presentation-core"]
+	path = external/recomp-presentation-core
+	url = https://github.com/RetroPortingToolKit/recomp-presentation-core.git

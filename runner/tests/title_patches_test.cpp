@@ -1,8 +1,10 @@
 #include "title_patches.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "state.h"
 
@@ -27,6 +29,8 @@ constexpr uint32_t kMainRamSize = 0x400000u;
 constexpr uint8_t kSentinel = 0xA5u;
 
 std::array<uint8_t, kMainRamSize> g_main_ram{};
+uint16_t g_render_width = 256;
+bool g_guest_wide = false;
 
 bool require(bool value) {
     return value;
@@ -62,6 +66,15 @@ bool unchanged(uint32_t addr) {
 
 }  // namespace
 
+extern "C" {
+ArmCpuState g_cpu{};
+NdsCpu g_nds_active = NDS_ARM9;
+}
+
+const ArmCpuState& scheduler_cpu_state(int) {
+    return g_cpu;
+}
+
 bool bus_get_region(const char* name, BusRegion* out) {
     if (!name || !out || std::strcmp(name, "mainram") != 0) return false;
     out->ptr = g_main_ram.data();
@@ -82,13 +95,215 @@ extern "C" void bus_write_u32_slow(uint32_t addr, uint32_t val) {
 }
 
 uint16_t nds_gpu3d_output_width() {
-    return 256;
+    return g_render_width;
 }
 
-void nds_gpu3d_set_guest_wide_projection(bool) {
+void nds_gpu3d_set_guest_wide_projection(bool enabled) {
+    g_guest_wide = enabled;
+}
+
+bool test_mkds_object_clipping() {
+    constexpr uint32_t camera = 0x02300000u;
+    constexpr uint32_t planes = 0x0217B550u;
+    g_main_ram.fill(0);
+    const auto put = [](uint32_t addr, int32_t value) {
+        bus_write_u32_slow(addr, static_cast<uint32_t>(value));
+    };
+    const auto get = [](uint32_t addr) {
+        int32_t value;
+        std::memcpy(&value, &g_main_ram[main_ram_offset(addr)], sizeof(value));
+        return value;
+    };
+    put(0x0207722Cu, 0xFA0175FBu);
+    put(0x020D5094u, planes);
+    // The render camera can differ from the player camera (intro/replay).
+    put(0x0217AC74u, 0x02310000u);
+    put(0x0217AA4Cu, camera);
+    put(camera + 0x6Cu, 0x1555);
+    put(camera + 0x70u, 1024);
+    put(camera + 0x80u, -795);
+    put(camera + 0x84u, 795);
+    // Native planes captured at the user's Luigi Circuit reproduction.
+    put(planes, 3234);
+    put(planes + 8u, 2511);
+    put(planes + 12u, -3234);
+    put(planes + 20u, 2511);
+    const std::vector<uint8_t> native(g_main_ram.begin(), g_main_ram.end());
+    g_render_width = 448;
+    nds_title_patches_set_mkds_adaptive(false, 448);
+    nds_title_patches_projection_begin();
+    if (std::memcmp(native.data(), g_main_ram.data(), native.size())) return false;
+    nds_title_patches_set_mkds_adaptive(true, 448);
+    g_render_width = 256;
+    nds_title_patches_projection_begin();
+    if (std::memcmp(native.data(), g_main_ram.data(), native.size())) return false;
+    g_render_width = 448;
+    nds_title_patches_projection_begin();
+    const int32_t x = get(planes), z = get(planes + 8u);
+    // A point with |x/z| == 1 is outside the native side plane but inside
+    // the widened side plane. Keep normalized normals and both side signs.
+    if (2511 - 3234 >= 0 || z - x <= 0 || x < 2427 || x > 2431 ||
+        z < 3296 || z > 3301 || get(planes + 12u) != -x ||
+        get(planes + 20u) != z) return false;
+    std::vector<uint8_t> allowed = native;
+    for (uint32_t offset : {0u, 8u, 12u, 20u})
+        std::memcpy(allowed.data() + main_ram_offset(planes + offset),
+                    &g_main_ram[main_ram_offset(planes + offset)], 4);
+    // Camera zoom, vertical planes, near/far clipping and unrelated memory
+    // must remain byte-identical.
+    if (std::memcmp(allowed.data(), g_main_ram.data(), allowed.size())) return false;
+    nds_title_patches_projection_begin();
+    if (std::memcmp(allowed.data(), g_main_ram.data(), allowed.size()) ||
+        nds_title_patches_debug_state().mkds_object_wide_applied != 2u) return false;
+
+    // A fresh native frustum from a changed FOV is widened again.
+    put(camera + 0x80u, -1024);
+    put(camera + 0x84u, 1024);
+    put(planes, 2896);
+    put(planes + 8u, 2896);
+    put(planes + 12u, -2896);
+    put(planes + 20u, 2896);
+    nds_title_patches_projection_begin();
+    if (get(planes + 8u) <= get(planes) ||
+        nds_title_patches_debug_state().mkds_object_wide_applied != 4u) return false;
+    const std::vector<uint8_t> wide(g_main_ram.begin(), g_main_ram.end());
+    // Loading already widened planes into fresh host patch state must not
+    // widen them cumulatively.
+    nds_title_patches_set_mkds_adaptive(true, 448);
+    nds_title_patches_projection_begin();
+    if (std::memcmp(wide.data(), g_main_ram.data(), wide.size()) ||
+        !nds_title_patches_debug_state().mkds_object_wide_active ||
+        nds_title_patches_debug_state().mkds_object_wide_applied != 0u) return false;
+    // The current output width, rather than the maximum, determines culling.
+    put(planes, 2896); put(planes + 8u, 2896);
+    put(planes + 12u, -2896); put(planes + 20u, 2896);
+    g_render_width = 320;
+    nds_title_patches_projection_begin();
+    if (get(planes) < 2557 || get(planes) > 2561 ||
+        get(planes + 8u) < 3196 || get(planes + 8u) > 3200) return false;
+    put(0x0207722Cu, 0);
+    nds_title_patches_projection_begin();
+    if (nds_title_patches_debug_state().mkds_object_wide_active) return false;
+    nds_title_patches_set_mkds_adaptive(false, 448);
+    g_render_width = 256;
+    return true;
+}
+
+bool test_mph_exact_wide_width() {
+    constexpr uint32_t addresses[] = {0x02110820u,0x0211C620u,0x02110FF8u,0x02111000u};
+    constexpr uint32_t native[] = {0x1555u,0xE2810001u,0xE5990670u,0xE1A00600u};
+    const auto get=[](uint32_t address) {
+        uint32_t value;std::memcpy(&value,g_main_ram.data()+main_ram_offset(address),4);return value;
+    };
+    const auto seed=[&]() {
+        g_main_ram.fill(0);
+        for(unsigned i=0;i<4;++i)bus_write_u32_slow(addresses[i],native[i]);
+        bus_write_u32_slow(0x0211081Cu,0x021230CCu);
+        bus_write_u32_slow(0x0211C618u,0xE59A1670u);
+        bus_write_u32_slow(0x02110FFCu,0xE5991664u);
+    };
+    seed();const std::vector<uint8_t> original(g_main_ram.begin(),g_main_ram.end());
+    // Start with the actual 16:9 width, then change existing supported widths
+    // on the resident overlay. Check the emitted ARM computation numerically.
+    for(uint16_t width:{342u,256u,320u,384u,448u,510u,342u}) {
+        g_render_width=width;
+        nds_title_patches_set_mph_adventure_wide(true,width);
+        nds_title_patches_start_frame();
+        const auto state=nds_title_patches_debug_state();
+        if(!state.mph_adventure_wide_enabled || !state.mph_adventure_wide_active ||
+            state.mph_adventure_wide_width!=width || !g_guest_wide)return false;
+        uint32_t mov=get(addresses[2]),shift=get(addresses[3]);
+        if((mov&0xFFFFF000u)!=0xE3A00000u || (shift&~0xF80u)!=0xE1A00000u)return false;
+        unsigned rot=((mov>>8)&15u)*2u;uint32_t value=mov&255u;
+        if(rot)value=(value>>rot)|(value<<(32u-rot));
+        unsigned bits=(shift>>7)&31u;
+        if((value<<bits)!=(uint32_t(width)<<12) ||
+            get(addresses[0])!=(0x1555u*width+128u)/256u ||
+            get(addresses[1])!=0xE2810000u+width-255u)return false;
+        auto allowed=original;
+        for(uint32_t address:addresses)
+            std::memcpy(allowed.data()+main_ram_offset(address),g_main_ram.data()+main_ram_offset(address),4);
+        if(!std::equal(g_main_ram.begin(),g_main_ram.end(),allowed.begin()))return false;
+        nds_title_patches_start_frame();
+        const auto repeated=nds_title_patches_debug_state();
+        if(!std::equal(g_main_ram.begin(),g_main_ram.end(),allowed.begin()) || std::memcmp(state.mph_adventure_wide_site_applied,
+            repeated.mph_adventure_wide_site_applied,sizeof state.mph_adventure_wide_site_applied))return false;
+    }
+    // Current-build states restore guest RAM, while the current host width
+    // remains selected. An older valid group must be rebound as one group.
+    const std::vector<uint8_t> saved_342(g_main_ram.begin(), g_main_ram.end());
+    for (uint16_t width : {384u, 448u}) {
+        g_render_width = width;
+        nds_title_patches_set_mph_adventure_wide(true, width);
+        nds_title_patches_start_frame();
+        if (!nds_title_patches_debug_state().mph_adventure_wide_active) return false;
+    }
+    std::copy(saved_342.begin(), saved_342.end(), g_main_ram.begin());
+    nds_title_patches_start_frame();
+    if (!nds_title_patches_debug_state().mph_adventure_wide_active || !g_guest_wide ||
+        get(addresses[0]) != (0x1555u * 448u + 128u) / 256u ||
+        get(addresses[1]) != 0xE28100C1u || get(addresses[2]) != 0xE3A00D07u ||
+        get(addresses[3]) != 0xE1A00600u) return false;
+    // Individually valid words from two widths are not a valid patch group.
+    std::copy(saved_342.begin(), saved_342.end(), g_main_ram.begin());
+    bus_write_u32_slow(addresses[0], (0x1555u * 448u + 128u) / 256u);
+    const std::vector<uint8_t> mixed(g_main_ram.begin(), g_main_ram.end());
+    nds_title_patches_start_frame();
+    if (!std::equal(g_main_ram.begin(), g_main_ram.end(), mixed.begin()) ||
+        nds_title_patches_debug_state().mph_adventure_wide_active || g_guest_wide) return false;
+    std::copy(saved_342.begin(), saved_342.end(), g_main_ram.begin());
+    bus_write_u32_slow(0x02110FFCu, 0xE5991668u);
+    const std::vector<uint8_t> wrong_neighbor(g_main_ram.begin(), g_main_ram.end());
+    nds_title_patches_start_frame();
+    if (!std::equal(g_main_ram.begin(), g_main_ram.end(), wrong_neighbor.begin()) ||
+        nds_title_patches_debug_state().mph_adventure_wide_active || g_guest_wide) return false;
+    std::copy(saved_342.begin(), saved_342.end(), g_main_ram.begin());
+    nds_title_patches_set_mph_adventure_wide(false, 342);
+    nds_title_patches_start_frame();
+    if (!std::equal(g_main_ram.begin(), g_main_ram.end(), original.begin()) ||
+        nds_title_patches_debug_state().mph_adventure_wide_active || g_guest_wide) return false;
+    // A fresh native-aspect profile can load a wide current-build snapshot.
+    nds_title_patches_set_mph_adventure_wide(false, 256);
+    g_render_width = 256;
+    std::copy(saved_342.begin(), saved_342.end(), g_main_ram.begin());
+    nds_title_patches_start_frame();
+    if (!std::equal(g_main_ram.begin(), g_main_ram.end(), original.begin()) || g_guest_wide) return false;
+    nds_title_patches_set_mph_adventure_wide(true, 342);
+    g_render_width = 342;
+    nds_title_patches_start_frame();
+    g_render_width = 256;
+    nds_title_patches_start_frame();
+    if (!std::equal(g_main_ram.begin(), g_main_ram.end(), original.begin()) || g_guest_wide) return false;
+    g_render_width = 342;
+    nds_title_patches_start_frame();
+    if (!std::equal(g_main_ram.begin(), g_main_ram.end(), saved_342.begin()) || !g_guest_wide) return false;
+    nds_title_patches_set_mph_adventure_wide(false, 256, false);
+    g_render_width = 256;
+    nds_title_patches_start_frame();
+    if (!std::equal(g_main_ram.begin(), g_main_ram.end(), saved_342.begin()) || g_guest_wide) return false;
+    nds_title_patches_set_mph_adventure_wide(false, 256, true);
+    std::copy(mixed.begin(), mixed.end(), g_main_ram.begin());
+    nds_title_patches_start_frame();
+    if (!std::equal(g_main_ram.begin(), g_main_ram.end(), mixed.begin()) || g_guest_wide) return false;
+    std::copy(saved_342.begin(), saved_342.end(), g_main_ram.begin());
+    nds_title_patches_start_frame();
+    if (!std::equal(g_main_ram.begin(), g_main_ram.end(), original.begin()) || g_guest_wide) return false;
+    // A different instruction in the adjacent consumer must reject the whole
+    // patch, preserving all words rather than installing half a constant.
+    seed();bus_write_u32_slow(addresses[3],0xE1A00000u);const std::vector<uint8_t> foreign(g_main_ram.begin(),g_main_ram.end());
+    nds_title_patches_set_mph_adventure_wide(true,342);g_render_width=342;
+    nds_title_patches_start_frame();
+    if(!std::equal(g_main_ram.begin(),g_main_ram.end(),foreign.begin()) || nds_title_patches_debug_state().mph_adventure_wide_active || g_guest_wide)return false;
+    seed();g_render_width=256;const std::vector<uint8_t> narrow(g_main_ram.begin(),g_main_ram.end());
+    nds_title_patches_start_frame();
+    if(!std::equal(g_main_ram.begin(),g_main_ram.end(),narrow.begin()) || g_guest_wide)return false;
+    nds_title_patches_set_mph_adventure_wide(false,342);g_render_width=256;
+    return true;
 }
 
 int main() {
+    if (!test_mph_exact_wide_width()) return 101;
+    if (!test_mkds_object_clipping()) return 100;
     for (uint8_t slot = 0; slot < 4u; ++slot) {
         reset_main_ram(slot);
         const int32_t dx = slot == 2u ? -17 : static_cast<int32_t>(10 + slot);
