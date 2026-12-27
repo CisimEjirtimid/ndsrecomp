@@ -321,6 +321,11 @@ set(NDS_TITLE_ROM_SHA1 "" CACHE STRING
 # into the runner. Link `nds_title_plugin_api` from it for the header.
 set(NDS_TITLE_PLUGIN_DIR "" CACHE PATH
     "Optional title repository directory with an nds_title_plugin library")
+# Several plugins in one runner, each for its own cartridge: the one whose
+# rom_sha1 matches starts. Such a directory names its library target
+# ${NDS_TITLE_PLUGIN_TARGET}, which is set while it is added.
+set(NDS_TITLE_PLUGIN_DIRS "" CACHE STRING
+    "Semicolon list of title plugin directories, besides NDS_TITLE_PLUGIN_DIR")
 # Multi-title form: parallel lists, one bank directory per exact ROM SHA-1.
 # One runner binary can then serve several cartridges (e.g. a two-in-one
 # repository like Pokemon Black/White), registering only the bank group whose
@@ -1246,14 +1251,48 @@ add_library(nds_title_plugin_api INTERFACE)
 target_include_directories(nds_title_plugin_api INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/plugin_api)
 target_link_libraries(nds_runner PRIVATE nds_title_plugin_api)
-if(NDS_TITLE_PLUGIN_DIR)
-    add_subdirectory("${NDS_TITLE_PLUGIN_DIR}"
-        "${CMAKE_CURRENT_BINARY_DIR}/title_plugin")
-    if(NOT TARGET nds_title_plugin)
-        message(FATAL_ERROR
-            "NDS_TITLE_PLUGIN_DIR must define a target named nds_title_plugin")
-    endif()
-    target_link_libraries(nds_runner PRIVATE nds_title_plugin)
+set(_plugin_dirs ${NDS_TITLE_PLUGIN_DIR} ${NDS_TITLE_PLUGIN_DIRS})
+list(REMOVE_DUPLICATES _plugin_dirs)
+if(_plugin_dirs)
+    # Every plugin defines nds_title_plugin(); each library's is renamed as it
+    # is compiled, and a generated table lists them.
+    set(_plugin_index 0)
+    set(_plugin_decls)
+    set(_plugin_rows)
+    foreach(_plugin_dir IN LISTS _plugin_dirs)
+        set(_suffix)
+        if(_plugin_index GREATER 0)
+            set(_suffix "_${_plugin_index}")
+        endif()
+        set(NDS_TITLE_PLUGIN_TARGET "nds_title_plugin${_suffix}")
+        add_subdirectory("${_plugin_dir}"
+            "${CMAKE_CURRENT_BINARY_DIR}/title_plugin${_suffix}")
+        if(NOT TARGET ${NDS_TITLE_PLUGIN_TARGET})
+            message(FATAL_ERROR
+                "${_plugin_dir} must define the target ${NDS_TITLE_PLUGIN_TARGET} "
+                "(NDS_TITLE_PLUGIN_TARGET)")
+        endif()
+        set(_entry "nds_title_plugin_entry_${_plugin_index}")
+        target_compile_definitions(${NDS_TITLE_PLUGIN_TARGET} PRIVATE
+            nds_title_plugin=${_entry})
+        target_link_libraries(nds_runner PRIVATE ${NDS_TITLE_PLUGIN_TARGET})
+        string(APPEND _plugin_decls
+            "extern \"C\" const NdsTitlePlugin* ${_entry}(void);\n")
+        string(APPEND _plugin_rows "    ${_entry},\n")
+        math(EXPR _plugin_index "${_plugin_index} + 1")
+    endforeach()
+    unset(NDS_TITLE_PLUGIN_TARGET)
+    set(_plugin_table "${CMAKE_CURRENT_BINARY_DIR}/title_plugin_table.cpp")
+    file(CONFIGURE OUTPUT "${_plugin_table}" @ONLY CONTENT
+"#include \"title_plugin.h\"
+#include \"nds_title_plugin.h\"
+
+@_plugin_decls@
+const NdsTitlePluginEntry g_nds_title_plugins[] = {
+@_plugin_rows@};
+const unsigned g_nds_title_plugin_count = @_plugin_index@;
+")
+    target_sources(nds_runner PRIVATE "${_plugin_table}")
     target_compile_definitions(nds_runner PRIVATE NDS_HAVE_TITLE_PLUGIN=1)
 endif()
 if(NDS_PLATFORM_EXTENSION_SOURCES)

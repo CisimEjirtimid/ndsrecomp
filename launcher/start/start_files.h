@@ -61,6 +61,18 @@ struct Config {
 
 bool read_config(const fs::path& file, Config* out, std::string* error);
 
+// The games one window starts: one from a title's own config, or those a
+// config lists (`games`), whose runner then plays them all.
+struct Library {
+    std::string title;
+    std::vector<Config> games;
+    fs::path data;  // where it notes the game played last
+};
+bool read_library(const fs::path& file, Library* out, std::string* error);
+// The game played last, an index; -1: none yet.
+int last_game(const Library& library);
+void note_last_game(const Library& library, int index);
+
 enum File { kRom, kBios9, kBios7, kFirmware, kFileCount };
 const char* file_label(File file);
 
@@ -121,6 +133,13 @@ bool remove_profile(const Config& config, int id, std::string* error);
 
 // "Dec 25 18:22" for a file's time; empty when it is missing.
 std::string file_when(const fs::path& path);
+// Where the player was: the newest autosave of the profile in use, or the
+// one before when that is gone. `when` is empty without one.
+struct Place {
+    std::string title, when;
+    fs::path picture;
+};
+Place last_place(const Config& config);
 std::string now_stamp();  // 20261225-182200
 
 struct Launch {

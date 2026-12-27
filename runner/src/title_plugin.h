@@ -5,6 +5,13 @@
 #include <vector>
 
 struct NdsTitleAchievement;
+struct NdsTitlePlugin;
+
+// The plugins built in, one per cartridge at most (written by CMake, see
+// NDS_TITLE_PLUGIN_DIRS).
+using NdsTitlePluginEntry = const NdsTitlePlugin* (*)();
+extern const NdsTitlePluginEntry g_nds_title_plugins[];
+extern const unsigned g_nds_title_plugin_count;
 
 // Runner side of the title plugin ABI (plugin_api/nds_title_plugin.h).
 //
@@ -13,8 +20,8 @@ struct NdsTitleAchievement;
 // at the start of every VBlank the plugin sees it and decides what the
 // guest gets for the next frame. Without an active plugin nothing changes.
 
-// Starts the built-in plugin when `enabled`, one is compiled in, and it was
-// written for `rom_sha1`. Returns whether a plugin is now active.
+// Starts the built-in plugin written for `rom_sha1`, when `enabled` and there
+// is one. Returns whether a plugin is now active.
 bool nds_title_plugin_init(const std::string& rom_sha1, bool enabled);
 bool nds_title_plugin_active();
 
