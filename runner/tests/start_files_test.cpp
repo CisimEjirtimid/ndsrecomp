@@ -1,0 +1,236 @@
+// The start window's file work: what it says about wrong files, which saves
+// it takes, and that a save is never lost.
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+
+#include "sha1.h"
+#include "start_files.h"
+#include "start_menu.h"
+
+using namespace start;
+
+static int failures = 0;
+#define CHECK(x) \
+    do { if (!(x)) { std::printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #x); ++failures; } } while (0)
+
+static void put(const fs::path& p, const std::vector<uint8_t>& d) {
+    std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(d.data()),
+                                             static_cast<std::streamsize>(d.size()));
+}
+static std::vector<uint8_t> get(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+static std::vector<uint8_t> rom(const char* title, const char* code, size_t size) {
+    std::vector<uint8_t> d(size, 0xAA);
+    std::memset(d.data(), 0, 0x200);
+    std::memcpy(d.data(), title, std::strlen(title));
+    std::memcpy(&d[12], code, 4);
+    return d;
+}
+
+int main(int argc, char** argv) {
+    const fs::path dir = fs::current_path() / from_utf8("start_files_test \xC5\xBE");
+    fs::remove_all(dir);
+    fs::create_directories(dir / "extra");
+    const std::vector<uint8_t> good = rom("GAME", "ABCE", 0x10000);
+    const std::string sha1 = gba::sha1(good.data(), good.size()).hex();
+    {
+        std::ofstream f(dir / "start.toml");
+        f << "title = \"A Game\"\n[game]\nsha1 = \"" << sha1
+          << "\"\ncode = \"ABCE\"\n[paths]\nrunner = \"runner.exe\"\ndata = \"my data\"\n"
+             "[save]\nname = \"a.sav\"\nsize = 1024\nmagic = \"SAVE\"\n"
+             "[defaults]\ngame = \"game.nds\"\n"
+             "[[option]]\nargs = [\"--config\", \"{root}/game.toml\"]\n"
+             "[[option]]\nif_exists = \"extra\"\nargs = [\"--pack\", \"{path}\"]\n"
+             "env = { PACK = \"{path}\" }\n"
+             "[[option]]\nenv = { SEEN = \"{profile}/seen.txt\", GOALS = \"{data}/goals.txt\" }\n"
+             "[[option]]\nif_exists = \"missing\"\nargs = [\"--never\"]\n";
+    }
+    Config c;
+    std::string error;
+    CHECK(read_config(dir / "start.toml", &c, &error));
+    CHECK(!read_config(dir / "none.toml", &c, &error) && !error.empty());
+    CHECK(read_config(dir / "start.toml", &c, &error));
+
+    // Game files.
+    auto rom_note = [&](const std::vector<uint8_t>& d) {
+        put(dir / "x.nds", d);
+        return check_file(c, kRom, dir / "x.nds").note;
+    };
+    put(dir / "game.nds", good);
+    CHECK(check_file(c, kRom, dir / "game.nds").ok);
+    CHECK(rom_note(rom("GAME", "ABCP", 0x10000)).find("European version; the American") !=
+          std::string::npos);
+    CHECK(rom_note(rom("OTHER", "XYZE", 0x10000)).find("another game (OTHER)") !=
+          std::string::npos);
+    CHECK(rom_note(rom("GAME", "ABCE", 0x20000)).find("changed or damaged") != std::string::npos);
+    CHECK(rom_note(rom("GAME", "ABCE", 0xF000)).find("trimmed") != std::string::npos);
+    CHECK(rom_note({'P', 'K', 3, 4, 0}).find("archive") != std::string::npos);
+    CHECK(rom_note({1, 2, 3}).find("not a Nintendo DS game") != std::string::npos);
+    CHECK(!check_file(c, kRom, dir / "nothing").ok && !check_file(c, kRom, {}).ok);
+    put(dir / "b9", std::vector<uint8_t>(4096, 1));
+    put(dir / "b7", std::vector<uint8_t>(16384, 1));
+    std::vector<uint8_t> fw(256 * 1024, 0xFF);
+    std::memcpy(&fw[8], "MACh", 4);
+    put(dir / "fw", fw);
+    CHECK(identify_file(dir / "b9") == kBios9 && identify_file(dir / "b7") == kBios7);
+    CHECK(identify_file(dir / "fw") == kFirmware && identify_file(dir / "x.nds") == kRom);
+    CHECK(check_file(c, kFirmware, dir / "fw").ok);
+    CHECK(check_file(c, kBios9, dir / "b7").note == "This is the ARM7 BIOS file");
+    CHECK(check_file(c, kBios9, dir / "b9").note.find("bad dump") != std::string::npos);
+    put(dir / "fw2", std::vector<uint8_t>(256 * 1024, 0));
+    CHECK(!check_file(c, kFirmware, dir / "fw2").ok);
+
+    // Choices survive, with any letters in the path.
+    Choices choices = read_choices(c);
+    CHECK(choices.paths[kRom] == dir / "game.nds");
+    choices.paths[kFirmware] = dir / "fw";
+    choices.checked = file_stamp(dir / "game.nds");
+    CHECK(write_choices(c, choices));
+    CHECK(read_choices(c).paths[kFirmware] == dir / "fw");
+    CHECK(read_choices(c).checked == choices.checked);
+
+    // Saves.
+    std::vector<uint8_t> save(1024, 7);
+    std::memcpy(save.data(), "SAVE", 4);
+    auto converted = [&](std::vector<uint8_t> d) { return convert_save(c, std::move(d), &error); };
+    CHECK(converted(save) == save);
+    std::vector<uint8_t> padded = save;
+    padded.resize(2048, 0);
+    CHECK(converted(padded) == save);
+    std::vector<uint8_t> twice = save;
+    twice.insert(twice.end(), save.begin(), save.end());
+    CHECK(converted(twice) == save);
+    std::vector<uint8_t> dsv = save;
+    dsv.resize(1024 + 122 - 16, 3);
+    dsv.insert(dsv.end(), "|-DESMUME SAVE-|", "|-DESMUME SAVE-|" + 16);
+    CHECK(converted(dsv) == save);
+    std::vector<uint8_t> junk = save;
+    junk.resize(2048, 0);
+    junk[1500] = 1;
+    CHECK(converted(junk).empty());
+    CHECK(converted(std::vector<uint8_t>(1024, 0xFF)).empty() && error == "This save is empty");
+    CHECK(converted(std::vector<uint8_t>(100, 1)).empty() && converted({}).empty());
+
+    put(dir / "in.sav", save);
+    CHECK(import_save(c, dir / "in.sav").ok && get(c.save_path()) == save);
+    CHECK(list_backups(c).empty());
+    std::vector<uint8_t> second = save;
+    second[100] = 1;
+    put(dir / "in2.sav", second);
+    CHECK(import_save(c, dir / "in2.sav").ok && get(c.save_path()) == second);
+    CHECK(list_backups(c).size() == 1 && get(list_backups(c)[0].path) == save);
+    put(dir / "bad.sav", {1, 2, 3});
+    CHECK(!import_save(c, dir / "bad.sav").ok && get(c.save_path()) == second);
+    CHECK(back_up_save(c, &error) && back_up_save(c, &error));
+    CHECK(list_backups(c).size() == 2);  // the same save once
+    for (int i = 0; i < 40; ++i) {
+        second[200] = static_cast<uint8_t>(i);
+        put(c.save_path(), second);
+        CHECK(back_up_save(c, &error));
+    }
+    CHECK(list_backups(c).size() == 30);
+
+    // The command line.
+    const Launch l = build_launch(c, choices, true);
+    auto has = [&](const std::string& s) {
+        return std::find(l.args.begin(), l.args.end(), s) != l.args.end();
+    };
+    CHECK(has("--continue") && has(to_utf8(dir / "extra")) && !has("--never"));
+    CHECK(l.env.size() == 3 && l.env[0].first == "PACK");
+
+    // Profiles: the files there were are the first one's.
+    CHECK(c.save_path() == c.data / "a.sav" && list_profiles(c).size() == 1);
+    CHECK(list_profiles(c)[0].name == "Profile 1" && new_profile_name(c) == "Profile 2");
+    put(c.data / "seen.txt", {'1'});
+    fs::create_directories(c.states_path());
+    put(c.states_path() / "auto.nss", {'s'});
+    fs::last_write_time(c.states_path() / "auto.nss",
+                        fs::file_time_type::clock::now() - std::chrono::hours(50));
+    const std::string cyrillic = "\xD0\x90\xD0\xBD\xD0\xB0";
+    CHECK(make_profile(c, "  " + cyrillic + " ", false, &error) == 2);
+    CHECK(make_profile(c, "Profile 1", false, &error) == 0 && !error.empty());
+    CHECK(make_profile(c, "  ", false, &error) == 0);
+    CHECK(make_profile(c, "Copy", true, &error) == 3);
+    CHECK(list_profiles(c).size() == 3 && list_profiles(c)[1].name == cyrillic);
+    CHECK(list_profiles(c)[1].when.empty() && !list_profiles(c)[2].when.empty());
+    Config other = c;
+    other.profile = 3;
+    CHECK(get(other.save_path()) == get(c.save_path()) && list_backups(other).empty());
+    CHECK(get(other.profile_dir() / "seen.txt").size() == 1);
+    CHECK(fs::last_write_time(other.states_path() / "auto.nss") ==
+          fs::last_write_time(c.states_path() / "auto.nss"));
+    const std::vector<uint8_t> first = get(c.save_path());
+    CHECK(import_save(other, dir / "in.sav").ok && get(c.save_path()) == first);
+    CHECK(list_backups(other).size() == 1 && list_backups(c).size() == 30);
+    const Launch lo = build_launch(other, choices, false);
+    CHECK(std::find(lo.args.begin(), lo.args.end(), to_utf8(other.save_path())) != lo.args.end());
+    auto env = [](const Launch& of, const std::string& name) {
+        for (const auto& [k, v] : of.env)
+            if (k == name) return v;
+        return std::string();
+    };
+    CHECK(env(lo, "SEEN") == to_utf8(other.profile_dir()) + "/seen.txt");
+    CHECK(env(lo, "GOALS") == env(l, "GOALS") && env(lo, "SEEN") != env(l, "SEEN"));
+    CHECK(name_profile(c, 1, "Me", &error) && profile_name(c, 1) == "Me");
+    CHECK(name_profile(c, 1, "Me", &error) && !name_profile(c, 3, "Me", &error));
+    CHECK(list_profiles(c).size() == 3);  // the first one's name is no profile more
+    choices.profile = 3;
+    CHECK(write_choices(c, choices) && read_choices(c).profile == 3);
+    CHECK(!remove_profile(c, 1, &error) && remove_profile(c, 3, &error));
+    CHECK(!fs::exists(other.save_path()) && list_profiles(c).size() == 2);
+    CHECK(fs::exists(c.data / "profiles" / "deleted") && read_choices(c).profile == 1);
+    CHECK(get(c.save_path()) == first);
+
+    CHECK(quote_argument("a") == "a" && quote_argument("a b\\") == "\"a b\\\\\"");
+    CHECK(quote_argument("a\"b") == "\"a\\\"b\"" && quote_argument("") == "\"\"");
+    const std::string log = "[x] hi\r\nrefusing to start: no good\r\n[sdl] bye\r\n";
+    put(dir / "log", {log.begin(), log.end()});
+    CHECK(failure_reason(dir / "log") == "No good" && failure_reason(dir / "none").empty());
+
+    // The menu skips what can't be chosen; a click beside the list is none.
+    Menu menu;
+    if (argc > 1 && menu.init(argv[1], argv[1])) {
+        Page p;
+        p.title = "T";
+        p.items = {{1, "one", "", Item::Plain, false}, {2, "two", "", Item::Plain, true},
+                   {3, "three", "", Item::Plain, true}};
+        menu.set_page(p);
+        CHECK(menu.render(1100, 700).size() == 1100u * 700u && !menu.dirty());
+        menu.input(Input::Accept);
+        CHECK(menu.take_action() == 2);
+        menu.input(Input::Down);
+        menu.input(Input::Down);
+        menu.input(Input::Accept);
+        CHECK(menu.take_action() == 2);
+        menu.pointer_move(900, 10);
+        menu.pointer_down();
+        CHECK(menu.take_action() == 0);
+        menu.input(Input::Back);
+        CHECK(menu.take_action() == Menu::kBack);
+        // A line to type: a suggestion is replaced, letters the font lacks
+        // are left out.
+        p.entry = p.replace = true;
+        p.value = "Profile 2";
+        menu.set_page(p);
+        menu.type(" ");
+        CHECK(menu.value() == "Profile 2");
+        menu.type("An");
+        menu.type("\xC5\xBE\n\xF0\x9F\x98\x80");
+        CHECK(menu.value() == "An\xC5\xBE");
+        CHECK(menu.render(1100, 700).size() == 1100u * 700u);
+        menu.erase();
+        CHECK(menu.value() == "An");
+        menu.type(std::string(50, 'x'));
+        CHECK(menu.value().size() == 32);
+    }
+    fs::remove_all(dir);
+    std::printf("start_files_test: %s\n", failures ? "FAILED" : "ok");
+    return failures != 0;
+}

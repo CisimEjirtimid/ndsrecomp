@@ -83,6 +83,7 @@
 #include "coverage_manifest.h"
 #include "title_patches.h"
 #include "title_plugin.h"
+#include "nds_title_plugin.h"
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
 #include "melonds_compute/ComputeHost.h"
 #include "melonds_compute/CpuSurvivorHost.h"
@@ -540,6 +541,7 @@ int main(int argc, char** argv) {
     std::string cli_savestate_dir;
     std::string cli_save_state_on_exit;
     std::string cli_load_state;
+    bool cli_continue = false;
     uint64_t budget = 4000000ull;
     bool serve = false;
     bool interactive = false;
@@ -818,6 +820,10 @@ int main(int argc, char** argv) {
             cli_savestate_dir = argv[++i];
         } else if (a == "--load-state" && i + 1 < argc) {
             cli_load_state = argv[++i];
+        } else if (a == "--screenshot-dir" && i + 1 < argc) {
+            frontend_options.screenshot_dir = argv[++i];
+        } else if (a == "--continue") {
+            cli_continue = true;
         } else if (a == "--save-state-on-exit" && i + 1 < argc) {
             cli_save_state_on_exit = argv[++i];
         } else if (a == "--help" || a == "-h") {
@@ -897,7 +903,7 @@ int main(int argc, char** argv) {
                 "[--live-overlay-activation-delay-ms N] "
                 "[--live-overlay-auto-delay-ms N] "
                 "[--live-overlay-auto-cooldown-ms N] "
-                "[--savestate-dir DIR] [--load-state FILE] "
+                "[--savestate-dir DIR] [--load-state FILE] [--continue] [--screenshot-dir DIR] "
                 "[--save-state-on-exit FILE] "
                 "[--force-tier3 | NDS_FORCE_TIER3=1]\n",
                 argv[0]);
@@ -954,6 +960,32 @@ int main(int argc, char** argv) {
         if (nds_load_runtime_setting(cli_runtime_settings_path,
                                      "texture_pack", &value))
             frontend_options.texture_pack = value != "off";
+        nds_load_runtime_setting(cli_runtime_settings_path, "window",
+                                 &frontend_options.window_size);
+        if (nds_load_runtime_setting(cli_runtime_settings_path, "volume",
+                                     &value))
+            frontend_options.volume = static_cast<uint8_t>(
+                std::clamp(std::atoi(value.c_str()), 0, 100));
+        if (nds_load_runtime_setting(cli_runtime_settings_path, "autosave",
+                                     &value))
+        {
+            // "off", "closing" or minutes; "on" is the default.
+            frontend_options.autosave = value != "off";
+            if (value == "closing") frontend_options.autosave_minutes = 0;
+            else if (const int minutes = std::atoi(value.c_str()); minutes > 0)
+                frontend_options.autosave_minutes = static_cast<unsigned>(std::min(minutes, 60));
+        }
+        if (nds_load_runtime_setting(cli_runtime_settings_path, "fullscreen",
+                                     &value))
+            frontend_options.fullscreen = value == "on"
+                ? NdsFullscreenMode::Borderless : NdsFullscreenMode::Off;
+        if (nds_load_runtime_setting(cli_runtime_settings_path,
+                                     "internal_resolution", &value)) {
+            const int scale = std::atoi(value.c_str());
+            if (scale >= 1 && scale <= 12)
+                frontend_options.internal_resolution =
+                    static_cast<uint8_t>(scale);
+        }
     }
     NdsFullscreenOverrideError fullscreen_error =
         NdsFullscreenOverrideError::None;
@@ -2077,6 +2109,17 @@ int main(int argc, char** argv) {
             return 2;
         }
         nds_title_plugin_init(rom_sha1, choice != "off");
+        frontend_options.control_bindings =
+            nds_runtime_settings_under(cli_runtime_settings_path, "bind.");
+        for (int i = 0; i < nds_title_plugin_option_count(); ++i) {
+            const NdsTitleOption* option = nds_title_plugin_option(i);
+            const std::string saved = nds_runtime_setting(
+                cli_runtime_settings_path,
+                (std::string("plugin.") + option->key).c_str());
+            for (int v = 0; v < option->count; ++v)
+                if (saved == option->values[v])
+                    nds_title_plugin_set_option(i, v, true);
+        }
     }
 #if defined(NDS_MPH_MATH_HLE)
     if (mph_hle::initialize(rom_sha1.c_str())) {
@@ -2099,6 +2142,7 @@ int main(int argc, char** argv) {
             frontend_options.savestate_directory =
                 (std::filesystem::path(cli_savestate_dir) / rom_sha1).string();
         frontend_options.startup_state_path = cli_load_state;
+        frontend_options.continue_autosave = cli_continue;
         frontend_options.exit_state_path = cli_save_state_on_exit;
         // Measurement escape hatch: savestate identity is build-exact
         // (savestate.cpp load refuses any other build id), which is right for

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -17,6 +18,7 @@
 #include <utility>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1348,7 +1350,7 @@ bool transaction_allowed(std::string* error) {
 // Only the scheduler-owner capture touches emulation state. The worker below
 // owns every vector/field it encodes and never calls an exporter or validator.
 bool capture_core(const NdsSavestateIdentity& identity, CoreState* core,
-                  std::string* error) {
+                  std::string* error, bool validate = true) {
     TransactionGuard transaction;
     if (!transaction.locked) {
         set_error(error, "savestate requires the scheduler owner between rounds");
@@ -1365,14 +1367,14 @@ bool capture_core(const NdsSavestateIdentity& identity, CoreState* core,
     }
 
     if (!export_core_state(core, error)) return false;
-    if (!validate_core_state(*core, error)) return false;
+    if (validate && !validate_core_state(*core, error)) return false;
 
     return true;
 }
 
-bool publish_core(const std::string& path, const NdsSavestateIdentity& identity,
-                  const CoreState& core, std::string* error) {
-    std::vector<Section> sections;
+bool encode_core(const NdsSavestateIdentity& identity, const CoreState& core,
+                 std::vector<Section>* out, std::string* error) {
+    std::vector<Section>& sections = *out;
     if (!append_section(sections, kSectionIden, encode_identity(identity), error) ||
         !append_section(sections, kSectionSchd,
                         encode_scheduler(core.scheduler), error) ||
@@ -1395,7 +1397,13 @@ bool publish_core(const std::string& path, const NdsSavestateIdentity& identity,
 #if defined(NDS_OFFLINE_ARM7)
     if (!append_section(sections, kSectionOff7, core.offline_arm7, error)) return false;
 #endif
+    return true;
+}
 
+bool publish_core(const std::string& path, const NdsSavestateIdentity& identity,
+                  const CoreState& core, std::string* error) {
+    std::vector<Section> sections;
+    if (!encode_core(identity, core, &sections, error)) return false;
     return atomic_write_file(path, build_file(sections), error);
 }
 
@@ -1500,10 +1508,14 @@ bool nds_savestate_poll_save_core(NdsSavestateAsyncSaveResult* result) {
     return true;
 }
 
-bool nds_savestate_load_core(const std::string& path,
-                             const NdsSavestateIdentity& expected_identity,
-                             std::string* error) {
-    nds_savestate_wait_for_pending_save();
+namespace {
+
+using LoadedSections = std::vector<std::pair<DirEntry, std::vector<uint8_t>>>;
+
+// `read` brings the sections, once the machine is ours.
+template <typename Read>
+bool restore_core(Read&& read, const NdsSavestateIdentity& expected_identity,
+                  std::string* error, const NdsSavestateLoadPolicy& policy) {
     TransactionGuard transaction;
     if (!transaction.locked) {
         set_error(error, "savestate requires the scheduler owner between rounds");
@@ -1515,8 +1527,8 @@ bool nds_savestate_load_core(const std::string& path,
         set_error(error, "expected savestate identity is invalid");
         return false;
     }
-    std::vector<std::pair<DirEntry, std::vector<uint8_t>>> sections;
-    if (!load_file(path, &sections, error)) return false;
+    LoadedSections sections;
+    if (!read(&sections)) return false;
 
     std::vector<uint8_t> payload;
     NdsSavestateIdentity identity{};
@@ -1525,7 +1537,7 @@ bool nds_savestate_load_core(const std::string& path,
         set_error(error, "savestate identity section is missing or corrupt");
         return false;
     }
-    if (identity.build_id != expected_identity.build_id) {
+    if (identity.build_id != expected_identity.build_id && !policy.any_build) {
         set_error(error, "savestate build id mismatch");
         return false;
     }
@@ -1597,10 +1609,26 @@ bool nds_savestate_load_core(const std::string& path,
     // live flags from the separately exported `previous` snapshot below.
     loaded.peripherals.backup_persistence_detached = 1u;
     loaded.peripherals.firmware_persistence_detached = 1u;
-    if (!validate_core_state(loaded, error)) return false;
 
     CoreState previous{};
     if (!export_core_state(&previous, error)) return false;
+    if (policy.keep_live_saves) {
+        NdsIoPeripheralSaveState& to = loaded.peripherals;
+        const NdsIoPeripheralSaveState& live = previous.peripherals;
+        if (to.backup_type == live.backup_type &&
+            to.backup_size == live.backup_size) {
+            to.backup_data = live.backup_data;
+            to.backup_dirty = live.backup_dirty;
+            to.backup_persistence_detached = live.backup_persistence_detached;
+        }
+        if (to.firmware_data.size() == live.firmware_data.size()) {
+            to.firmware_data = live.firmware_data;
+            to.firmware_dirty = live.firmware_dirty;
+            to.firmware_persistence_detached =
+                live.firmware_persistence_detached;
+        }
+    }
+    if (!validate_core_state(loaded, error)) return false;
 #if defined(NDS_AUDIT_MAIN_SHA)
     nds_path_audit_before_restore();
 #endif
@@ -1615,6 +1643,156 @@ bool nds_savestate_load_core(const std::string& path,
         return false;
     }
     return true;
+}
+
+}  // namespace
+
+bool nds_savestate_load_core(const std::string& path,
+                             const NdsSavestateIdentity& expected_identity,
+                             std::string* error,
+                             const NdsSavestateLoadPolicy& policy) {
+    nds_savestate_wait_for_pending_save();
+    return restore_core(
+        [&](LoadedSections* sections) { return load_file(path, sections, error); },
+        expected_identity, error, policy);
+}
+
+namespace {
+
+// Moments kept in memory. Little of the machine changes between two of them,
+// so each is cut into pages and shares those that did not with the one before.
+constexpr size_t kMomentPage = 4096;
+using MomentPage = std::shared_ptr<const std::vector<uint8_t>>;
+struct Moment {
+    struct Part {
+        uint32_t tag = 0;
+        size_t size = 0;
+        std::vector<MomentPage> pages;
+    };
+    uint32_t id = 0;
+    std::vector<Part> parts;
+};
+// The copy is taken by the scheduler's owner; cutting it up is a worker's.
+struct MomentStore {
+    std::deque<Moment> kept;
+    std::future<std::pair<Moment, std::unique_ptr<CoreState>>> pending;
+    uint32_t pending_id = 0;
+    std::unique_ptr<CoreState> spare;  // its buffers, used again
+
+    void finish() {
+        if (!pending.valid()) return;
+        auto done = pending.get();
+        spare = std::move(done.second);
+        if (done.first.parts.empty()) return;
+        kept.push_back(std::move(done.first));
+        while (kept.size() > NDS_SAVESTATE_MOMENTS) kept.pop_front();
+    }
+};
+MomentStore g_moments;
+
+Moment cut_moment(uint32_t id, const std::vector<Section>& sections, const Moment* before) {
+    Moment out;
+    out.id = id;
+    for (const Section& s : sections) {
+        const Moment::Part* old = nullptr;
+        if (before)
+            for (const Moment::Part& p : before->parts)
+                if (p.tag == s.tag) old = &p;
+        Moment::Part part{s.tag, s.payload.size(), {}};
+        for (size_t at = 0; at < s.payload.size(); at += kMomentPage) {
+            const size_t n = std::min(kMomentPage, s.payload.size() - at);
+            const size_t i = at / kMomentPage;
+            if (old && i < old->pages.size() && old->pages[i]->size() == n &&
+                std::memcmp(old->pages[i]->data(), s.payload.data() + at, n) == 0) {
+                part.pages.push_back(old->pages[i]);
+                continue;
+            }
+            part.pages.push_back(std::make_shared<const std::vector<uint8_t>>(
+                s.payload.begin() + at, s.payload.begin() + at + n));
+        }
+        out.parts.push_back(std::move(part));
+    }
+    return out;
+}
+
+}  // namespace
+
+bool nds_savestate_keep_moment(uint32_t id, const NdsSavestateIdentity& identity,
+                               std::string* error) {
+    try {
+        g_moments.finish();
+        std::unique_ptr<CoreState> core = std::move(g_moments.spare);
+        if (!core) core = std::make_unique<CoreState>();
+        if (!capture_core(identity, core.get(), error, false)) {
+            g_moments.spare = std::move(core);
+            return false;
+        }
+        // Only finish() changes `kept`, and it waits for the worker first.
+        const Moment* before = g_moments.kept.empty() ? nullptr : &g_moments.kept.back();
+        g_moments.pending_id = id;
+        g_moments.pending = std::async(
+            std::launch::async, [id, identity, before, core = std::move(core)]() mutable {
+                std::vector<Section> sections;
+                Moment moment;
+                if (encode_core(identity, *core, &sections, nullptr))
+                    moment = cut_moment(id, sections, before);
+                return std::make_pair(std::move(moment), std::move(core));
+            });
+        return true;
+    } catch (const std::exception& e) {
+        set_error(error, e.what());
+        return false;
+    }
+}
+
+bool nds_savestate_return_to_moment(uint32_t id, const NdsSavestateIdentity& identity,
+                                    std::string* error) {
+    try {
+        g_moments.finish();
+        const auto it = std::find_if(g_moments.kept.begin(), g_moments.kept.end(),
+                                     [id](const Moment& m) { return m.id == id; });
+        if (it == g_moments.kept.end()) {
+            set_error(error, "that moment is no longer kept");
+            return false;
+        }
+        const auto read = [&](LoadedSections* sections) {
+            for (const Moment::Part& part : it->parts) {
+                DirEntry entry{};
+                entry.tag = part.tag;
+                std::vector<uint8_t> payload;
+                payload.reserve(part.size);
+                for (const MomentPage& page : part.pages)
+                    payload.insert(payload.end(), page->begin(), page->end());
+                sections->push_back({entry, std::move(payload)});
+            }
+            return true;
+        };
+        nds_savestate_wait_for_pending_save();
+        if (!restore_core(read, identity, error, {true, false})) return false;
+        g_moments.kept.erase(it + 1, g_moments.kept.end());
+        return true;
+    } catch (const std::exception& e) {
+        set_error(error, e.what());
+        return false;
+    }
+}
+
+void nds_savestate_forget_moments() {
+    try {
+        g_moments.finish();
+    } catch (const std::exception&) {
+    }
+    g_moments.kept.clear();
+}
+
+size_t nds_savestate_moment_bytes() {
+    std::set<const std::vector<uint8_t>*> pages;
+    size_t bytes = 0;
+    for (const Moment& m : g_moments.kept)
+        for (const Moment::Part& part : m.parts)
+            for (const MomentPage& page : part.pages)
+                if (pages.insert(page.get()).second) bytes += page->size();
+    return bytes;
 }
 
 bool nds_savestate_check_eligibility(std::string* error) {

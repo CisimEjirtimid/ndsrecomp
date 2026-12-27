@@ -1,0 +1,137 @@
+#pragma once
+
+// The start window's work on files, free of SDL: the title's config, the
+// player's own dumps and what is wrong with one, saves and their backups,
+// and the runner's command line. See docs/start_window.md.
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace start {
+
+namespace fs = std::filesystem;
+
+std::string to_utf8(const fs::path& path);
+fs::path from_utf8(const std::string& text);
+
+// Arguments and environment added when `if_exists` is there (`{path}` in
+// them); empty: always.
+struct Option {
+    std::string if_exists;
+    std::vector<std::string> args;
+    std::vector<std::pair<std::string, std::string>> env;
+};
+
+struct Config {
+    std::string title;
+    std::string sha1;       // the game this build plays
+    std::string game_code;  // its four letters ("AWIE")
+    fs::path root;          // the config's folder
+    fs::path runner;
+    fs::path data;          // the player's files: saves, states, settings
+    fs::path work;          // the runner's working directory and logs
+    std::string save_name = "game.sav";
+    uint32_t save_size = 0;   // 0: any
+    std::string save_magic;   // a save's first bytes, when they are fixed
+    std::string states_dir = "states";
+    std::vector<fs::path> path;  // folders added to PATH (runtime DLLs)
+    std::vector<fs::path> make_dirs;
+    std::vector<Option> options;
+    std::array<fs::path, 4> defaults;  // where the files are, until chosen
+    std::string profiles_text;  // what the title says about its profiles
+
+    // The profile in use (Choices::profile). The first one's files lie in
+    // `data` itself, the others' in a numbered folder each: a name can have
+    // letters the runner's file paths can't.
+    int profile = 1;
+    fs::path profile_dir(int id) const {
+        return id <= 1 ? data : data / "profiles" / std::to_string(id);
+    }
+    fs::path profile_dir() const { return profile_dir(profile); }
+    fs::path save_path() const { return profile_dir() / from_utf8(save_name); }
+    fs::path backup_dir() const { return profile_dir() / "backups"; }
+    // The savestates of this game (the runner keeps a folder per ROM).
+    fs::path states_path() const { return profile_dir() / from_utf8(states_dir) / sha1; }
+};
+
+bool read_config(const fs::path& file, Config* out, std::string* error);
+
+enum File { kRom, kBios9, kBios7, kFirmware, kFileCount };
+const char* file_label(File file);
+
+struct FileState {
+    bool ok = false;
+    std::string note;  // what is wrong, for the player
+};
+FileState check_file(const Config& config, File file, const fs::path& path);
+// Which of the files `path` is (right or not, by its size); kFileCount: none.
+File identify_file(const fs::path& path);
+
+// The player's choices, kept in <data>/start.txt.
+struct Choices {
+    std::array<fs::path, kFileCount> paths;
+    // The game's size and time when its checksum was last right: hashing
+    // 128 MB every start is what this saves.
+    std::string checked;
+    int profile = 1;
+};
+Choices read_choices(const Config& config);
+bool write_choices(const Config& config, const Choices& choices);
+std::string file_stamp(const fs::path& path);
+
+struct SaveResult {
+    bool ok = false;
+    std::string message;
+};
+// Another program's save as this game's: its trailer (DeSmuME's .dsv) and
+// the padding of flash cards cut off. Empty with `error` when it is none.
+std::vector<uint8_t> convert_save(const Config& config, std::vector<uint8_t> data,
+                                  std::string* error);
+// Copy the save in use to the backups, unless the newest one is the same.
+// False only when a copy was needed and failed.
+bool back_up_save(const Config& config, std::string* error);
+SaveResult import_save(const Config& config, const fs::path& from);
+struct Backup {
+    fs::path path;
+    std::string when;
+};
+std::vector<Backup> list_backups(const Config& config);  // newest first
+
+// Profiles: playthroughs side by side, each with its own save, backups,
+// savestates and whatever the title's options keep under {profile}.
+struct Profile {
+    int id = 1;
+    std::string name;
+    std::string when;  // last saved; empty: no save yet
+};
+std::vector<Profile> list_profiles(const Config& config);  // the first one first
+std::string profile_name(const Config& config, int id);
+std::string new_profile_name(const Config& config);  // "Profile 2", not taken
+bool name_profile(const Config& config, int id, const std::string& name, std::string* error);
+// Its number; 0 with `error` when it could not be made. `copy`: with
+// everything of the profile in use but its backups.
+int make_profile(const Config& config, const std::string& name, bool copy, std::string* error);
+// Moved to <data>/profiles/deleted, not erased. Never the first one.
+bool remove_profile(const Config& config, int id, std::string* error);
+
+// "Dec 25 18:22" for a file's time; empty when it is missing.
+std::string file_when(const fs::path& path);
+std::string now_stamp();  // 20261225-182200
+
+struct Launch {
+    std::vector<std::string> args;
+    std::vector<std::pair<std::string, std::string>> env;
+    fs::path log;
+};
+Launch build_launch(const Config& config, const Choices& choices, bool resume);
+// One Windows command line argument, quoted for the C runtime's parser.
+std::string quote_argument(const std::string& argument);
+// Why the runner stopped, from the end of its log; empty when it says nothing.
+std::string failure_reason(const fs::path& log);
+
+}  // namespace start

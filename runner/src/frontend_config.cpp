@@ -76,6 +76,20 @@ bool nds_save_runtime_settings(const NdsFrontendOptions& options,
     return static_cast<bool>(file);
 }
 
+std::vector<std::pair<std::string, std::string>> nds_runtime_settings_under(
+        const std::string& path, const std::string& prefix) {
+    std::vector<std::pair<std::string, std::string>> out;
+    std::ifstream file{std::filesystem::path(path)};
+    std::string line;
+    while (std::getline(file, line)) {
+        const size_t equals = line.find('=');
+        if (equals != std::string::npos && line.rfind(prefix, 0) == 0)
+            out.emplace_back(line.substr(prefix.size(), equals - prefix.size()),
+                             line.substr(equals + 1));
+    }
+    return out;
+}
+
 std::string nds_runtime_setting(const std::string& path, const std::string& key) {
     std::ifstream file{std::filesystem::path(path)};
     std::string line;
@@ -764,6 +778,12 @@ bool nds_load_frontend_config(const std::string& path,
         }
     }
 
+    // Which keys and pad buttons actions start with ("key|key|pad|pad");
+    // the player's own choices (runtime settings) outrank them.
+    if (const toml::table* controls = root["controls"].as_table())
+        for (const auto& [key, node] : *controls)
+            if (const auto value = node.value<std::string>())
+                options->control_defaults.emplace_back(std::string(key.str()), *value);
     if (const toml::table* display = root["display"].as_table()) {
         if (const auto value = (*display)["fullscreen"].value<std::string>()) {
             if (!nds_parse_fullscreen_mode(*value, &options->fullscreen)) {

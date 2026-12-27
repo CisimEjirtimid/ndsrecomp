@@ -571,6 +571,42 @@ bool semantic_import_failure_rolls_back() {
     return ok;
 }
 
+bool moments_step_back() {
+    reset_test_machine();
+    scheduler_reset_cpu(0, 0xFFFF0000u, 0xD3u);
+    scheduler_reset_cpu(1, 0x00000000u, 0xD3u);
+    const NdsSavestateIdentity identity{
+        "build-a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
+    std::string error;
+    bool ok = true;
+    for (uint32_t id = 1; id <= 3; ++id) {
+        ok &= expect(seed_core_state(static_cast<uint8_t>(0x11u * id), 0x11111111u * id, id),
+                     "seed a moment");
+        ok &= expect(nds_savestate_keep_moment(id, identity, &error), error.c_str());
+    }
+    ok &= expect(!nds_savestate_return_to_moment(9, identity, &error), "unknown moment refused");
+    ok &= expect_live_seed(0x33u, 0x33333333u, 3u);
+    const size_t all = nds_savestate_moment_bytes();
+    ok &= expect(nds_savestate_return_to_moment(2, identity, &error), error.c_str());
+    ok &= expect_live_seed(0x22u, 0x22222222u, 2u);
+    ok &= expect(!nds_savestate_return_to_moment(3, identity, &error), "later moments forgotten");
+    ok &= expect(nds_savestate_moment_bytes() < all, "their pages too");
+    ok &= expect(nds_savestate_return_to_moment(1, identity, &error), error.c_str());
+    ok &= expect_live_seed(0x11u, 0x11111111u, 1u);
+    // Unchanged pages are shared: more of the same costs next to nothing.
+    const size_t one = nds_savestate_moment_bytes();
+    for (uint32_t id = 10; id < 10 + NDS_SAVESTATE_MOMENTS; ++id)
+        ok &= expect(nds_savestate_keep_moment(id, identity, &error), error.c_str());
+    ok &= expect(!nds_savestate_return_to_moment(1, identity, &error), "the oldest is dropped");
+    ok &= expect(nds_savestate_moment_bytes() < one * 3, "pages shared");
+    ok &= expect(nds_savestate_return_to_moment(10, identity, &error), error.c_str());
+    ok &= expect_live_seed(0x11u, 0x11111111u, 1u);
+    nds_savestate_forget_moments();
+    ok &= expect(!nds_savestate_return_to_moment(10, identity, &error), "all forgotten");
+    runtime_shutdown();
+    return ok;
+}
+
 NdsIoCoreSaveState patterned_io(uint32_t seed) {
     NdsIoCoreSaveState out{};
     out.vcount = static_cast<uint16_t>(seed % 263u);
@@ -957,6 +993,26 @@ bool peripheral_roundtrip_rollback_and_deadlines() {
     ok &= expect(actual.backup_persistence_detached != 0u &&
                  actual.firmware_persistence_detached != 0u,
                  "historical mutable flash is detached from canonical files");
+
+    // A player's load goes back in the game, not in its save files.
+    ok &= expect(io_peripheral_savestate_import(current, &error),
+                 "restore current peripheral state before a player's load") &&
+        expect(nds_savestate_load_core(path.string(), identity, &error,
+                                       {true, false}),
+               error.c_str());
+    actual = {};
+    expected = saved;
+    expected.backup_data = current.backup_data;
+    expected.backup_dirty = current.backup_dirty;
+    expected.backup_persistence_detached = current.backup_persistence_detached;
+    expected.firmware_data = current.firmware_data;
+    expected.firmware_dirty = current.firmware_dirty;
+    expected.firmware_persistence_detached =
+        current.firmware_persistence_detached;
+    ok &= expect(io_peripheral_savestate_export(&actual),
+                 "export peripheral state after a player's load");
+    ok &= expect(same_peripherals(actual, expected),
+                 "a player's load keeps the live saves and their files");
 
     ok &= expect(io_peripheral_savestate_import(current, &error),
                  "restore current peripheral state before apply failure");
@@ -1439,6 +1495,7 @@ int main() {
     bool ok = true;
     ok &= core_roundtrip();
     ok &= async_capture_and_publication();
+    ok &= moments_step_back();
     ok &= identity_rejects();
     ok &= corrupt_section_rejects();
     ok &= scheduler_cpu_byte_layout_is_stable();

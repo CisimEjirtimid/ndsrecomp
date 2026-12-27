@@ -1,5 +1,8 @@
 #include "title_plugin.h"
 
+#include <deque>
+#include <map>
+#include <mutex>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -28,6 +31,11 @@ uint16_t g_touch_last_x = 0, g_touch_last_y = 0;
 bool g_presented = false;  // the plugin drew the last presented frame
 NdsTitleInput g_host{};
 uint8_t g_keyboard[NDS_TITLE_KEYBOARD_SIZE] = {};
+uint32_t g_actions_pressed = 0;  // since the last VBlank
+std::atomic<int> g_pad_pointer{0};
+std::vector<std::string> g_action_labels;
+bool g_action_labels_pad = false;
+std::map<std::string, std::pair<std::string, bool>> g_control_labels;
 
 uint32_t host_read(uint32_t addr, void* dst, uint32_t len) {
     auto* out = static_cast<uint8_t*>(dst);
@@ -114,13 +122,64 @@ void host_log(const char* message) {
                  message);
 }
 
+// Asked for by the plugin during a frame, served by the frontend after it.
+std::atomic<uint32_t> g_keep_moment{0}, g_go_back{0};
+uint32_t g_last_moment = 0, g_restored = 0;
+
+uint32_t host_keep_moment() {
+    if (++g_last_moment == NDS_RESTORED_STATE) g_last_moment = 1;
+    g_keep_moment = g_last_moment;
+    return g_last_moment;
+}
+
+void host_go_back(uint32_t moment) { g_go_back = moment; }
+
+std::mutex g_notices_lock;  // the chapter's too
+std::deque<NdsTitleNotice> g_notices;
+
+NdsTitleChapter g_chapter;
+
+void host_keep_chapter(int number, const char* title) {
+    if (number < 1 || number > 32) return;
+    const std::lock_guard<std::mutex> hold(g_notices_lock);
+    // The picture's request never replaces a start not yet kept.
+    if (g_chapter.number && !g_chapter.title.empty() && !title) return;
+    g_chapter = {static_cast<unsigned>(number), title ? title : ""};
+}
+
+void host_notify(const char* title, const char* detail) {
+    if (!title || !*title) return;
+    const std::lock_guard<std::mutex> hold(g_notices_lock);
+    if (g_notices.size() < 16) g_notices.push_back({title, detail ? detail : ""});
+}
+
+int host_action_label(int index, char* out, size_t cap, int* pad) {
+    if (index < 0 || static_cast<size_t>(index) >= g_action_labels.size() ||
+        g_action_labels[index].empty() || !out || !cap)
+        return 0;
+    std::snprintf(out, cap, "%s", g_action_labels[index].c_str());
+    if (pad) *pad = g_action_labels_pad ? 1 : 0;
+    return 1;
+}
+
+int host_control_label(const char* id, char* out, size_t cap, int* pad) {
+    const auto it = g_control_labels.find(id ? id : "");
+    if (it == g_control_labels.end() || it->second.first.empty() || !out || !cap) return 0;
+    std::snprintf(out, cap, "%s", it->second.first.c_str());
+    if (pad) *pad = it->second.second ? 1 : 0;
+    return 1;
+}
+
 const NdsTitleHost kHost = {NDS_TITLE_PLUGIN_ABI, host_read, host_frame,
                             host_log, host_write, host_capture_layers,
                             host_layers, host_set_view_roll,
                             host_skip_view_roll, host_fast_forward,
                             host_hide_3d_polygons, host_frame_textures,
                             host_read_texture, host_read_texture_palette,
-                            host_frame_polygons};
+                            host_frame_polygons, host_action_label,
+                            host_control_label, host_keep_moment,
+                            host_go_back, host_notify,
+                            host_keep_chapter};
 
 }  // namespace
 
@@ -210,7 +269,42 @@ void nds_title_plugin_latch_key(int scancode, bool down) {
         g_keyboard[scancode] = down ? 1u : 0u;
 }
 
+int nds_title_plugin_action_count() {
+    return g_plugin && g_plugin->actions ? std::min(g_plugin->action_count, 32) : 0;
+}
+
+const NdsTitleAction* nds_title_plugin_action(int index) {
+    return index >= 0 && index < nds_title_plugin_action_count()
+               ? &g_plugin->actions[index]
+               : nullptr;
+}
+
+void nds_title_plugin_latch_actions(uint32_t held) {
+    g_actions_pressed |= held & ~g_host.actions;
+    g_host.actions = held;
+}
+
+void nds_title_plugin_set_action_labels(std::vector<std::string> labels, bool pad) {
+    g_action_labels = std::move(labels);
+    g_action_labels_pad = pad;
+}
+
+void nds_title_plugin_set_control_label(const std::string& id, std::string label, bool pad) {
+    g_control_labels[id] = {std::move(label), pad};
+}
+
+uint32_t nds_title_plugin_take_keep_moment() { return g_keep_moment.exchange(0); }
+
+uint32_t nds_title_plugin_take_go_back() { return g_go_back.exchange(0); }
+
+void nds_title_plugin_note_restored(uint32_t moment) { g_restored = moment; }
+
+int nds_title_plugin_pad_pointer() {
+    return g_plugin ? g_pad_pointer.load(std::memory_order_relaxed) : 0;
+}
+
 void nds_title_plugin_release_keys() {
+    g_host.actions = g_actions_pressed = 0;
     std::fill(std::begin(g_keyboard), std::end(g_keyboard), uint8_t{0});
 }
 
@@ -218,11 +312,16 @@ void nds_title_plugin_vblank() {
     if (!g_plugin) return;
     ++g_frame;
     NdsTitleInput io = g_host;
+    io.actions |= g_actions_pressed;
+    g_actions_pressed = 0;
+    io.restored = g_restored;
+    g_restored = 0;
     // Motion is per frame: what moved since the last VBlank.
     g_host.mouse_dx = 0.0f;
     g_host.mouse_dy = 0.0f;
     g_host.wheel = 0.0f;
     if (g_plugin->frame) g_plugin->frame(&kHost, &io);
+    g_pad_pointer.store(io.pad_pointer, std::memory_order_relaxed);
     nds_apply_guest_keys(static_cast<uint16_t>(0x0FFFu & ~io.keys));
     nds_apply_guest_touch(io.touch_x, io.touch_y, io.touch_down != 0);
 }
@@ -244,6 +343,70 @@ int nds_title_plugin_pointer(float canvas_x, float canvas_y, uint16_t* x,
     if (!g_plugin || !g_presented) return -1;
     if (!g_plugin->pointer) return 0;
     return g_plugin->pointer(canvas_x, canvas_y, x, y) ? 1 : 0;
+}
+
+int nds_title_plugin_option_count() {
+    return g_plugin && g_plugin->options && g_plugin->get_option &&
+                   g_plugin->set_option
+               ? g_plugin->option_count
+               : 0;
+}
+
+const NdsTitleOption* nds_title_plugin_option(int index) {
+    return index >= 0 && index < nds_title_plugin_option_count()
+               ? &g_plugin->options[index]
+               : nullptr;
+}
+
+int nds_title_plugin_get_option(int index) {
+    return nds_title_plugin_option(index) ? g_plugin->get_option(index) : 0;
+}
+
+void nds_title_plugin_set_option(int index, int value, bool saved) {
+    const NdsTitleOption* option = nds_title_plugin_option(index);
+    if (option && value >= 0 && value < option->count)
+        g_plugin->set_option(index, value, saved ? 1 : 0);
+}
+
+bool nds_title_plugin_describes() { return g_plugin && g_plugin->describe; }
+
+std::string nds_title_plugin_describe() {
+    char text[160] = {};
+    if (!nds_title_plugin_describes() ||
+        !g_plugin->describe(&kHost, text, sizeof(text)))
+        return {};
+    text[sizeof(text) - 1] = 0;
+    return text;
+}
+
+std::vector<NdsTitleAchievement> nds_title_plugin_achievements() {
+    std::vector<NdsTitleAchievement> all;
+    if (!g_plugin || !g_plugin->achievement) return all;
+    for (int i = 0; i < 1000; ++i) {
+        NdsTitleAchievement a{};
+        if (!g_plugin->achievement(i, &a)) break;
+        a.title[sizeof(a.title) - 1] = a.detail[sizeof(a.detail) - 1] = 0;
+        all.push_back(a);
+    }
+    return all;
+}
+
+bool nds_title_plugin_take_notice(NdsTitleNotice* out) {
+    const std::lock_guard<std::mutex> hold(g_notices_lock);
+    if (g_notices.empty()) return false;
+    *out = std::move(g_notices.front());
+    g_notices.pop_front();
+    return true;
+}
+
+bool nds_title_plugin_has_chapters() { return g_plugin && g_plugin->chapters; }
+
+bool nds_title_plugin_take_chapter(NdsTitleChapter* out) {
+    const std::lock_guard<std::mutex> hold(g_notices_lock);
+    if (!g_chapter.number) return false;
+    *out = std::move(g_chapter);
+    g_chapter = {};
+    return true;
 }
 
 std::string nds_title_plugin_status() {
