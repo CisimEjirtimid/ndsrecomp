@@ -843,6 +843,9 @@ add_executable(nds_runner
     "${NDS_RECOMP_UI_ROOT}/src/common/recomp_runtime_ui.c"
     ${NDS_RUNTIME_UI_THEME_SOURCE}
     src/frontend.cpp
+    src/host_menu.cpp
+    src/ui_canvas.cpp
+    src/input_actions.cpp
     src/cpu_render_handoff.cpp
     src/main.cpp
     src/firmware_boot.cpp
@@ -1156,6 +1159,47 @@ target_include_directories(nds_runner PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/freebios      # embedded FreeBIOS (BSD-2-Clause)
     "${NDS_RECOMP_UI_ROOT}/src"
     "${NDS_RECOMP_UI_ROOT}/src/common")
+# The window menu's fonts (SIL OFL, assets/common/fonts/NOTICE.md).
+set_source_files_properties(src/host_menu.cpp src/ui_canvas.cpp src/frontend.cpp
+    PROPERTIES INCLUDE_DIRECTORIES
+    "${NDS_RECOMP_UI_ROOT}/src/third_party")
+add_custom_command(TARGET nds_runner POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:nds_runner>/fonts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${NDS_RECOMP_UI_ROOT}/assets/common/fonts/LatoLatin-Regular.ttf"
+        "${NDS_RECOMP_UI_ROOT}/assets/common/fonts/LatoLatin-Bold.ttf"
+        "${NDS_RECOMP_UI_ROOT}/assets/common/fonts/NOTICE.md"
+        "$<TARGET_FILE_DIR:nds_runner>/fonts")
+
+# The title's start window (docs/start_window.md): it runs nds_runner beside
+# it, so it is built next to it; NDS_START_CONFIG is what it opens when
+# started without an argument (a double click).
+set(NDS_START_CONFIG "" CACHE FILEPATH "Start window config of the title")
+if(NDS_SDL_BACKEND STREQUAL "SDL3")
+    set(NDS_START_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../launcher/start")
+    find_package(SDL3 CONFIG REQUIRED)
+    add_executable(nds_start WIN32
+        "${NDS_START_DIR}/start_main.cpp"
+        "${NDS_START_DIR}/start_menu.cpp"
+        "${NDS_START_DIR}/start_files.cpp"
+        src/ui_canvas.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support/sha1.cpp)
+    target_include_directories(nds_start PRIVATE src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support
+        "${NDS_RECOMP_UI_ROOT}/src/third_party")
+    ndsrecomp_link_tomlpp(nds_start)
+    if(NDS_START_CONFIG)
+        target_compile_definitions(nds_start PRIVATE
+            NDS_START_CONFIG="${NDS_START_CONFIG}")
+    endif()
+    # Started from the desktop, it finds no MinGW DLLs on PATH.
+    if(MINGW AND TARGET SDL3::SDL3-static)
+        target_link_libraries(nds_start PRIVATE SDL3::SDL3-static)
+        target_link_options(nds_start PRIVATE -static)
+    else()
+        target_link_libraries(nds_start PRIVATE SDL3::SDL3)
+    endif()
+endif()
 ndsrecomp_link_tomlpp(nds_runner)
 if(NOT MSVC)
     # Unmodified upstream melonDS sources carry their own warning posture;
@@ -1691,6 +1735,29 @@ ndsrecomp_link_tomlpp(frontend_config_test)
       ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/armv4t
       ${NDS_ARM_RECOMP_INCLUDE_DIRS})
   add_test(NAME savestate_slots_test COMMAND savestate_slots_test)
+
+  add_executable(host_menu_test tests/host_menu_test.cpp src/host_menu.cpp
+      src/ui_canvas.cpp)
+  target_include_directories(host_menu_test PRIVATE src vendor/stb
+      "${NDS_RECOMP_UI_ROOT}/src" "${NDS_RECOMP_UI_ROOT}/src/common"
+      "${NDS_RECOMP_UI_ROOT}/src/third_party")
+  add_executable(start_files_test tests/start_files_test.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../launcher/start/start_files.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../launcher/start/start_menu.cpp
+      src/ui_canvas.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support/sha1.cpp)
+  target_include_directories(start_files_test PRIVATE src
+      ${CMAKE_CURRENT_SOURCE_DIR}/../launcher/start
+      ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support
+      "${NDS_RECOMP_UI_ROOT}/src/third_party")
+  ndsrecomp_link_tomlpp(start_files_test)
+  add_test(NAME start_files_test COMMAND start_files_test
+      "${NDS_RECOMP_UI_ROOT}/assets/common/fonts/LatoLatin-Regular.ttf")
+  add_executable(input_actions_test tests/input_actions_test.cpp src/input_actions.cpp)
+  target_include_directories(input_actions_test PRIVATE src)
+  add_test(NAME input_actions_test COMMAND input_actions_test)
+  add_test(NAME host_menu_test COMMAND host_menu_test
+      "${NDS_RECOMP_UI_ROOT}/assets/common/fonts/LatoLatin-Regular.ttf")
 
   add_executable(network_savestate_guard_test
       tests/network_savestate_guard_test.cpp

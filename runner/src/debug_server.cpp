@@ -1417,6 +1417,7 @@ std::string handle(const std::string& line) {
         // {"cmd":"plugin_input","wheel":1} / {"key":<SDL scancode>,
         // "down":true} / {"x":640,"y":360,"over":true}: what a windowed
         // runner's mouse and keyboard give a title plugin, for headless runs.
+        // {"action":"<key>","down":true}: one of the plugin's actions.
         size_t p = 0;
         if (json_find(line, "wheel", p))
             nds_title_plugin_latch_wheel(
@@ -1424,6 +1425,15 @@ std::string handle(const std::string& line) {
         if (json_find(line, "key", p))
             nds_title_plugin_latch_key(static_cast<int>(json_i64(line, "key", -1)),
                                        json_bool(line, "down", true));
+        if (json_find(line, "action", p)) {
+            static uint32_t held = 0;
+            const std::string named = json_str(line, "action");
+            for (int i = 0; i < nds_title_plugin_action_count(); ++i)
+                if (named == nds_title_plugin_action(i)->key)
+                    held = json_bool(line, "down", true) ? held | 1u << i
+                                                         : held & ~(1u << i);
+            nds_title_plugin_latch_actions(held);
+        }
         if (json_find(line, "x", p))
             nds_title_plugin_latch_pointer(
                 static_cast<float>(json_i64(line, "x", 0)),
@@ -1539,6 +1549,18 @@ std::string handle(const std::string& line) {
             ok = nds_frontend_debug_mouse_motion(
                 static_cast<int>(json_i64(line, "dx", 0)),
                 static_cast<int>(json_i64(line, "dy", 0)));
+        } else if (action == "pointer") {
+            // Window pixels: the menu, and what a title plugin draws.
+            ok = nds_frontend_debug_pointer(
+                static_cast<int>(json_i64(line, "x", 0)),
+                static_cast<int>(json_i64(line, "y", 0)),
+                static_cast<int>(json_i64(line, "press", -1)));
+        } else if (action == "pad") {
+            // {"button":"a","down":true} or a stick / trigger direction
+            // ("righty+", "righttrigger") held at "percent".
+            ok = nds_frontend_debug_pad(
+                json_str(line, "button").c_str(), json_bool(line, "down", true),
+                static_cast<int>(json_i64(line, "percent", 100)));
         } else if (action == "touch") {
             ok = nds_frontend_debug_touch(
                 static_cast<uint16_t>(json_u64(line, "x", 0)),

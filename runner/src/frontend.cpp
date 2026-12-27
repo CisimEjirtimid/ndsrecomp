@@ -1,5 +1,6 @@
 #include "frontend.h"
 #include "shared_input_event.h"
+#include <ctime>
 #include <recomp_audio_native_queue.hpp>
 #include "host_profile.h"
 #include "frontend_window_size.h"
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -44,9 +46,12 @@
 #include "runtime_arm.h"
 #include "scheduler.h"
 #include "savestate_slots.h"
+#include "host_menu.h"
+#include "ui_canvas.h"
 #include "spu.h"
 #include "title_patches.h"
 #include "nds_title_plugin.h"
+#include "input_actions.h"
 #include "title_plugin.h"
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
 #include "melonds_compute/ComputeHost.h"
@@ -762,6 +767,7 @@ struct AudioQueue
 {
     // Host output only. Consumption, guest mixing and pacing remain active.
     bool output_muted = false;
+    std::atomic<int> volume{100};
     std::atomic<uint64_t> underruns{0};
     std::atomic<bool> started{false};
 };
@@ -812,6 +818,11 @@ void SDLCALL audio_callback(void* userdata, Uint8* stream, int len) {
     const uint32_t take = queue->pull(reinterpret_cast<int16_t*>(stream), requested);
     if (queue->output_muted)
         std::memset(stream, 0, static_cast<size_t>(len));
+    if (const int volume = queue->volume.load(std::memory_order_relaxed); volume != 100) {
+        auto* samples = reinterpret_cast<int16_t*>(stream);
+        for (int i = 0; i < len / 2; ++i)
+            samples[i] = static_cast<int16_t>(samples[i] * volume / 100);
+    }
     if (take < requested && queue->started.load(std::memory_order_relaxed)) {
         queue->underruns.fetch_add(1, std::memory_order_relaxed);
         nds_frontend_latency::shortage(
@@ -819,6 +830,53 @@ void SDLCALL audio_callback(void* userdata, Uint8* stream, int len) {
     }
 }
 #endif
+
+// A pad the debug server plays with, next to (or without) a real one.
+struct DebugPad {
+    bool used = false;
+    float axis[6] = {};
+};
+DebugPad g_debug_pad;
+
+// The mouse id of the pointer a pad moves.
+constexpr uint32_t kPadPointerMouse = 0x4E445350u;
+
+bool sdl_push_event(SDL_Event& event);
+void sdl_set_mouse_button_state(SDL_Event& event, bool down);
+
+// A left mouse button or a move (press -1) at window pixels (x, y).
+bool push_pointer(uint32_t window_id, float x, float y, int press, bool pad) {
+    SDL_Window* window = SDL_GetWindowFromID(window_id);
+    int ww = 0, wh = 0, pw = 0, ph = 0;
+    if (!window) return false;
+    SDL_GetWindowSize(window, &ww, &wh);
+#if defined(NDS_HAVE_SDL3)
+    SDL_GetWindowSizeInPixels(window, &pw, &ph);
+#else
+    pw = ww;
+    ph = wh;
+#endif
+    if (pw <= 0 || ph <= 0) return false;
+    const uint32_t which = pad ? kPadPointerMouse : 0u;
+    SDL_Event event{};
+    if (press < 0) {
+        event.type = SDL_MOUSEMOTION;
+        event.motion.windowID = window_id;
+        event.motion.which = which;
+        event.motion.x = static_cast<decltype(event.motion.x)>(x * ww / pw);
+        event.motion.y = static_cast<decltype(event.motion.y)>(y * wh / ph);
+    } else {
+        event.type = press ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+        event.button.windowID = window_id;
+        event.button.which = which;
+        event.button.button = SDL_BUTTON_LEFT;
+        sdl_set_mouse_button_state(event, press != 0);
+        event.button.clicks = 1;
+        event.button.x = static_cast<decltype(event.button.x)>(x * ww / pw);
+        event.button.y = static_cast<decltype(event.button.y)>(y * wh / ph);
+    }
+    return sdl_push_event(event);
+}
 
 bool sdl_push_event(SDL_Event& event) {
 #if defined(NDS_HAVE_SDL3)
@@ -885,6 +943,14 @@ bool sdl_event_shift(const SDL_Event& event) {
     return (event.key.mod & SDL_KMOD_SHIFT) != 0;
 #else
     return (event.key.keysym.mod & KMOD_SHIFT) != 0;
+#endif
+}
+
+bool sdl_event_alt(const SDL_Event& event) {
+#if defined(NDS_HAVE_SDL3)
+    return (event.key.mod & SDL_KMOD_ALT) != 0;
+#else
+    return (event.key.keysym.mod & KMOD_ALT) != 0;
 #endif
 }
 
@@ -993,56 +1059,44 @@ struct TouchMapping {
     int bottom_width = kScreenWidth;    // bottom screen texture width
 };
 
-void set_touch_from_mouse(float x, float y, bool down,
-                          const TouchMapping& mapping) {
-    uint16_t plugin_x = 0, plugin_y = 0;
-    switch (nds_title_plugin_pointer(x, y, &plugin_x, &plugin_y)) {
-    case 1:
-        nds_set_touch(plugin_x, plugin_y, down);
-        return;
-    case 0:
-        nds_set_touch(0, 0, false);
-        return;
-    default:
-        break;  // the frontend's own layout
+// The touchscreen pixel under canvas point (x, y); false off the screen.
+bool canvas_to_touch(float x, float y, const TouchMapping& mapping, uint16_t* touch_x,
+                     uint16_t* touch_y) {
+    switch (nds_title_plugin_pointer(x, y, touch_x, touch_y)) {
+    case 1: return true;
+    case 0: return false;
+    default: break;  // the frontend's own layout
     }
+    float tx = 0.0f, ty = 0.0f;
     if (nds_screen_layout_is_book(mapping.layout)) {
         const bool left_handed =
             mapping.layout == NdsScreenLayout::BookLeftHanded;
         const NdsLogicalRect area = nds_book_screen_area(
             left_handed, 1, mapping.bottom_width, mapping.canvas_height);
-        float screen_x = 0.0f;
-        float screen_y = 0.0f;
         const float content_left =
             static_cast<float>((mapping.bottom_width - kScreenWidth) / 2);
-        if (!down || !nds_book_logical_to_screen(left_handed, area, x, y,
-                                                 &screen_x, &screen_y) ||
-            screen_x < content_left ||
-            screen_x >= content_left + kScreenWidth) {
-            nds_set_touch(0, 0, false);
-            return;
-        }
-        nds_set_touch(
-            static_cast<uint16_t>(std::clamp<int>(
-                static_cast<int>(screen_x - content_left), 0,
-                kScreenWidth - 1)),
-            static_cast<uint16_t>(std::clamp<int>(
-                static_cast<int>(screen_y), 0, kScreenHeight - 1)),
-            true);
-        return;
+        if (!nds_book_logical_to_screen(left_handed, area, x, y, &tx, &ty) ||
+            tx < content_left || tx >= content_left + kScreenWidth)
+            return false;
+        tx -= content_left;
+    } else if (!nds_screen_touch_position(mapping.placement, mapping.bottom_width, x, y,
+                                          &tx, &ty)) {
+        return false;
     }
-    float tx{}, ty{};
-    if (!down || !nds_screen_touch_position(mapping.placement,
-                                            mapping.bottom_width, x, y,
-                                            &tx, &ty)) {
+    *touch_x = static_cast<uint16_t>(
+        std::clamp<int>(static_cast<int>(tx), 0, kScreenWidth - 1));
+    *touch_y = static_cast<uint16_t>(
+        std::clamp<int>(static_cast<int>(ty), 0, kScreenHeight - 1));
+    return true;
+}
+
+void set_touch_from_mouse(float x, float y, bool down,
+                          const TouchMapping& mapping) {
+    uint16_t touch_x = 0, touch_y = 0;
+    if (down && canvas_to_touch(x, y, mapping, &touch_x, &touch_y))
+        nds_set_touch(touch_x, touch_y, true);
+    else
         nds_set_touch(0, 0, false);
-        return;
-    }
-    const auto touch_x = static_cast<uint16_t>(std::clamp<int>(
-        static_cast<int>(tx), 0, kScreenWidth - 1));
-    const auto touch_y = static_cast<uint16_t>(std::clamp<int>(
-        static_cast<int>(ty), 0, kScreenHeight - 1));
-    nds_set_touch(touch_x, touch_y, true);
 }
 
 uint32_t audio_queue_count(const NdsAudioDevice& device, AudioQueue& queue) {
@@ -1157,6 +1211,17 @@ void close_audio(NdsAudioDevice& device) {
 #else
     SDL_CloseAudioDevice(device);
     device = 0;
+#endif
+}
+
+// `percent` of full output; a muted run stays muted.
+void set_audio_volume(NdsAudioDevice& device, AudioQueue& queue, int percent) {
+    queue.volume.store(percent, std::memory_order_relaxed);
+#if defined(NDS_HAVE_SDL3)
+    if (device.stream && !queue.output_muted)
+        SDL_SetAudioStreamGain(device.stream, percent / 100.0f);
+#else
+    (void)device;  // the callback scales
 #endif
 }
 
@@ -1319,6 +1384,12 @@ constexpr const char* kRuntimeTexturePackKey = "display.texture_pack";
 constexpr const char* kRuntimeTextureSamplingKey = "display.texture_sampling";
 constexpr const char* kRuntimeScreenGapKey = "display.screen_gap";
 constexpr const char* kRuntimeScreenGapSizeKey = "display.screen_gap_size";
+constexpr const char* kRuntimeFullscreenKey = "display.fullscreen";
+constexpr const char* kRuntimeResolutionKey = "display.internal_resolution";
+constexpr const char* kRuntimeVolumeKey = "audio.volume";
+constexpr const char* kRuntimeAutosaveKey = "game.autosave";
+// A title plugin's options, by its key.
+constexpr const char* kRuntimePluginPrefix = "plugin.";
 constexpr const char* kRuntimeResumeKey = "system.resume";
 constexpr const char* kRuntimeQuitKey = "system.quit";
 
@@ -1345,7 +1416,25 @@ struct RuntimeMenuState {
     bool textures_chosen = false;
     bool mouse_changed = false;
     bool gap_changed = false;
+    bool resolution_changed = false;
+    bool fullscreen_changed = false;
+    bool volume_changed = false;
+    // The game waits while the menu is open; a changed setting lets it
+    // draw this many frames, so the player sees what it does.
+    int preview_frames = 0;
+    // Settings to write as key=value lines by themselves.
+    std::vector<std::pair<std::string, std::string>> unsaved;
 };
+
+// The index of the title plugin's option a menu item stands for, or -1.
+int runtime_menu_plugin_option(const RecompRuntimeUiItem* item) {
+    const size_t prefix = std::strlen(kRuntimePluginPrefix);
+    if (std::strncmp(item->key, kRuntimePluginPrefix, prefix) != 0) return -1;
+    for (int i = 0; i < nds_title_plugin_option_count(); ++i)
+        if (std::strcmp(nds_title_plugin_option(i)->key, item->key + prefix) == 0)
+            return i;
+    return -1;
+}
 
 bool texture_filter_smooth(const NdsFrontendOptions& options) {
     return options.texture_filter == 2 ? options.texture_upscale > 1
@@ -1444,6 +1533,27 @@ int runtime_menu_get_value(void* context, const RecompRuntimeUiItem* item,
         *value_out = state->options->screen_gap_size;
         return 1;
     }
+    if (std::strcmp(item->key, kRuntimeFullscreenKey) == 0) {
+        *value_out = state->options->fullscreen != NdsFullscreenMode::Off;
+        return 1;
+    }
+    if (std::strcmp(item->key, kRuntimeResolutionKey) == 0) {
+        *value_out = state->options->internal_resolution;
+        return 1;
+    }
+    if (std::strcmp(item->key, kRuntimeVolumeKey) == 0) {
+        *value_out = state->options->volume;
+        return 1;
+    }
+    if (std::strcmp(item->key, kRuntimeAutosaveKey) == 0) {
+        *value_out = state->options->autosave
+            ? static_cast<int>(state->options->autosave_minutes) : -1;
+        return 1;
+    }
+    if (const int option = runtime_menu_plugin_option(item); option >= 0) {
+        *value_out = nds_title_plugin_get_option(option);
+        return 1;
+    }
     return 0;
 }
 
@@ -1451,6 +1561,41 @@ int runtime_menu_set_value(void* context, const RecompRuntimeUiItem* item,
                            int value) {
     auto* state = static_cast<RuntimeMenuState*>(context);
     if (!state || !state->options || !item) return 0;
+    state->preview_frames = 3;
+    if (std::strcmp(item->key, kRuntimeFullscreenKey) == 0) {
+        state->options->fullscreen = value ? NdsFullscreenMode::Borderless
+                                           : NdsFullscreenMode::Off;
+        state->fullscreen_changed = true;
+        state->unsaved.emplace_back("fullscreen", value ? "on" : "off");
+        return 1;
+    }
+    if (std::strcmp(item->key, kRuntimeResolutionKey) == 0) {
+        if (value < 1 || value > 12) return 0;
+        state->options->internal_resolution = static_cast<uint8_t>(value);
+        state->resolution_changed = true;
+        state->unsaved.emplace_back("internal_resolution", std::to_string(value));
+        return 1;
+    }
+    if (std::strcmp(item->key, kRuntimeVolumeKey) == 0) {
+        state->options->volume = static_cast<uint8_t>(std::clamp(value, 0, 100));
+        state->volume_changed = true;
+        state->unsaved.emplace_back("volume", std::to_string(value));
+        return 1;
+    }
+    if (std::strcmp(item->key, kRuntimeAutosaveKey) == 0) {
+        state->options->autosave = value >= 0;
+        if (value >= 0) state->options->autosave_minutes = static_cast<unsigned>(value);
+        state->unsaved.emplace_back(
+            "autosave", value < 0 ? "off" : value ? std::to_string(value) : "closing");
+        return 1;
+    }
+    if (const int option = runtime_menu_plugin_option(item); option >= 0) {
+        nds_title_plugin_set_option(option, value, false);
+        const NdsTitleOption* o = nds_title_plugin_option(option);
+        state->unsaved.emplace_back(item->key,
+                                    o->values[nds_title_plugin_get_option(option)]);
+        return 1;
+    }
     if (std::strcmp(item->key, kRuntimeMouseSensitivityKey) == 0) {
         if (value < 10 || value > 400) return 0;
         state->options->relative_mouse_sensitivity =
@@ -1532,6 +1677,10 @@ int runtime_menu_is_enabled(void* context, const RecompRuntimeUiItem* item) {
     if (std::strcmp(item->key, kRuntimeTexturePackKey) == 0)
         return nds_gpu3d_is_accelerated() && nds_texture_pack_available() ? 1
                                                                           : 0;
+    if (std::strcmp(item->key, kRuntimeResolutionKey) == 0)
+        return nds_gpu3d_is_accelerated() ? 1 : 0;
+    if (std::strcmp(item->key, kRuntimeAutosaveKey) == 0)
+        return state->options->savestate_directory.empty() ? 0 : 1;
     if (std::strcmp(item->key, kRuntimeScreenGapKey) == 0)
         return state->options->screen_layout == NdsScreenLayout::Stacked;
     if (std::strcmp(item->key, kRuntimeScreenGapSizeKey) == 0)
@@ -1548,6 +1697,10 @@ void runtime_menu_save(void* context) {
     else
         state->mouse_changed = state->gap_changed = false;
     const std::string& path = state->options->runtime_settings_path;
+    for (const auto& [key, value] : state->unsaved)
+        if (!save_runtime_setting(path, key, value))
+            std::fprintf(stderr, "[sdl] could not save %s\n", key.c_str());
+    state->unsaved.clear();
     if (state->layout_chosen &&
         !save_runtime_setting(
             path, "screen_layout",
@@ -1777,6 +1930,7 @@ uint32_t fullscreen_flags(NdsFullscreenMode mode) {
 #endif
 
 void plugin_canvas_destroy();
+void host_menu_textures_destroy();
 
 void destroy_presentation(FrontendPresentation& presentation) {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
@@ -1788,6 +1942,7 @@ void destroy_presentation(FrontendPresentation& presentation) {
     }
 #endif
     plugin_canvas_destroy();
+    host_menu_textures_destroy();
     if (presentation.book_menu) SDL_DestroyTexture(presentation.book_menu);
     presentation.book_menu = nullptr;
     for (int screen = 0; screen < 2; ++screen) {
@@ -2259,6 +2414,32 @@ bool create_presentation(const NdsFrontendOptions& options,
             options.window_scale, coordinate_scale, initial_size.top_width,
             initial_size.height, initial_size.bottom_width, initial_size.height);
     }
+    if (!options.window_scale && !presentation.separate && !presentation.pip &&
+        !g_capture.opt.enabled) {
+        SDL_Window* window = presentation.windows[0];
+        SDL_Rect usable{};
+#if defined(NDS_HAVE_SDL3)
+        SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &usable);
+#else
+        SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(window), &usable);
+#endif
+        int width = 0, height = 0;
+        const bool maximized = options.window_size == "max";
+        if (std::sscanf(options.window_size.c_str(), "%dx%d", &width, &height) != 2 ||
+            width < 320 || height < 240)
+            width = height = 0;
+        if (!width && (presentation.book || nds_title_plugin_wide_3d_width()) && usable.h > 0) {
+            height = usable.h * 3 / 4;
+            width = nds_title_plugin_wide_3d_width() ? height * 16 / 9
+                                                     : height * first_width / first_height;
+        }
+        if (width && usable.w > 0) {
+            // It may have been left on a larger screen.
+            SDL_SetWindowSize(window, std::min(width, usable.w), std::min(height, usable.h));
+            SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        }
+        if (maximized) SDL_MaximizeWindow(window);
+    }
     if (!presentation.gl_top) {
         presentation.renderers[0] = create_renderer(presentation.windows[0]);
         if (!presentation.renderers[0]) {
@@ -2510,6 +2691,152 @@ void draw_book_menu(FrontendPresentation& presentation, const CanvasView& view,
     SDL_UpdateTexture(presentation.book_menu, nullptr, surface.data(),
                       width * sizeof(uint32_t));
     render_texture(view, presentation.book_menu, SDL_Rect{0, 0, width, height});
+}
+
+// ---- The menu in the window's own pixels (host_menu.h) -------------------
+// Null when there is no font for it; the shared runtime menu then serves.
+std::unique_ptr<HostMenu> g_host_menu;
+struct HostMenuTexture {
+    SDL_Texture* texture = nullptr;
+    int w = 0, h = 0;
+};
+HostMenuTexture g_host_menu_panel, g_host_menu_toast;
+// The game's picture without menu or notice, for a savestate's card: read
+// back from the next presented frame when asked for.
+struct WindowShot {
+    bool wanted = false;
+    int w = 0, h = 0;
+    std::vector<uint32_t> pixels;
+    bool whole = false;  // at the window's size, not a card's
+} g_window_shot;
+constexpr int kShotWidth = 480;
+
+void render_output_size(SDL_Renderer* renderer, int* w, int* h);
+
+void host_menu_textures_destroy() {
+    for (HostMenuTexture* t : {&g_host_menu_panel, &g_host_menu_toast}) {
+        if (t->texture) SDL_DestroyTexture(t->texture);
+        *t = {};
+    }
+}
+
+// One SDL window that this frontend draws itself.
+bool host_menu_usable(const FrontendPresentation& presentation) {
+    return g_host_menu && !presentation.separate && !presentation.gl_top;
+}
+
+void read_window_shot(SDL_Renderer* renderer) {
+    g_window_shot.wanted = false;
+    g_window_shot.pixels.clear();
+#if defined(NDS_HAVE_SDL3)
+    SDL_Surface* surface = SDL_RenderReadPixels(renderer, nullptr);
+    if (!surface) return;
+    SDL_Surface* argb = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_ARGB8888);
+    SDL_DestroySurface(surface);
+    if (!argb) return;
+    std::vector<uint32_t> pixels(static_cast<size_t>(argb->w) * argb->h);
+    for (int y = 0; y < argb->h; ++y)
+        std::memcpy(pixels.data() + static_cast<size_t>(y) * argb->w,
+                    static_cast<const uint8_t*>(argb->pixels) +
+                        static_cast<size_t>(y) * argb->pitch,
+                    static_cast<size_t>(argb->w) * 4);
+    const int w = argb->w, h = argb->h;
+    SDL_DestroySurface(argb);
+#else
+    int w = 0, h = 0;
+    render_output_size(renderer, &w, &h);
+    if (w <= 0 || h <= 0) return;
+    std::vector<uint32_t> pixels(static_cast<size_t>(w) * h);
+    if (SDL_RenderReadPixels(renderer, nullptr, SDL_PIXELFORMAT_ARGB8888,
+                             pixels.data(), w * 4) != 0)
+        return;
+#endif
+    g_window_shot.pixels =
+        ui::thumbnail(pixels.data(), w, h, g_window_shot.whole ? w : kShotWidth,
+                      &g_window_shot.h);
+    g_window_shot.w = g_window_shot.h
+        ? static_cast<int>(g_window_shot.pixels.size()) / g_window_shot.h : 0;
+}
+
+void draw_host_menu_surface(const CanvasView& view, HostMenuTexture& t,
+                            const HostMenu::Surface& s) {
+    if (!s.pixels || s.w <= 0 || s.h <= 0) return;
+    bool upload = s.changed;
+    if (t.texture && (t.w != s.w || t.h != s.h)) {
+        SDL_DestroyTexture(t.texture);
+        t = {};
+    }
+    if (!t.texture) {
+        t.texture = SDL_CreateTexture(view.renderer, SDL_PIXELFORMAT_ARGB8888,
+                                      SDL_TEXTUREACCESS_STREAMING, s.w, s.h);
+        if (!t.texture) return;
+        t.w = s.w;
+        t.h = s.h;
+        SDL_SetTextureBlendMode(t.texture, SDL_BLENDMODE_BLEND);
+        set_texture_scale_nearest(t.texture);
+        upload = true;
+    }
+    if (upload) SDL_UpdateTexture(t.texture, nullptr, s.pixels, s.w * 4);
+    render_texture(view, t.texture, SDL_Rect{s.x, s.y, s.w, s.h});
+}
+
+// The pointer a pad moves: a ring with a dot, drawn over the window.
+struct PadPointer {
+    bool on = false, down = false;
+    float x = -1, y = -1;  // window pixels
+    HostMenuTexture texture;
+    std::vector<uint32_t> pixels;
+};
+PadPointer g_pad_pointer;
+
+void draw_pad_pointer(const CanvasView& view, int window_h) {
+    PadPointer& p = g_pad_pointer;
+    const int size = std::max(16, window_h / 24);
+    HostMenu::Surface s;
+    s.changed = static_cast<int>(p.pixels.size()) != size * size;
+    if (s.changed) {
+        p.pixels.assign(static_cast<size_t>(size) * size, 0u);
+        const float c = (size - 1) / 2.0f;
+        // Coverage of a ring of radius r and half width w, over a dark rim.
+        auto cover = [](float d, float r, float w) {
+            return std::clamp(w + 0.5f - std::fabs(d - r), 0.0f, 1.0f);
+        };
+        const float r = size * 0.36f, w = std::max(1.0f, size * 0.045f);
+        for (int y = 0; y < size; ++y)
+            for (int x = 0; x < size; ++x) {
+                const float d = std::hypot(x - c, y - c);
+                const float light = std::max(cover(d, r, w), cover(d, 0, w * 1.5f));
+                const float dark = std::max(cover(d, r, w * 2.2f), cover(d, 0, w * 2.7f));
+                const uint32_t v = static_cast<uint32_t>(
+                    255 * (dark > 0 ? light / std::max(light, dark) : 0));
+                const uint32_t a = static_cast<uint32_t>(255 * std::max(light, dark * 0.7f));
+                p.pixels[static_cast<size_t>(y) * size + x] = a << 24 | v << 16 | v << 8 | v;
+            }
+    }
+    s.w = s.h = size;
+    s.x = static_cast<int>(std::lround(p.x)) - size / 2;
+    s.y = static_cast<int>(std::lround(p.y)) - size / 2;
+    s.pixels = p.pixels.data();
+    draw_host_menu_surface(view, p.texture, s);
+}
+
+void draw_host_menu(const FrontendPresentation& presentation) {
+    if (!host_menu_usable(presentation)) return;
+    SDL_Renderer* renderer = presentation.renderers[0];
+    if (g_window_shot.wanted) read_window_shot(renderer);
+    CanvasView view = canvas_view(presentation, 0);
+    int w = 0, h = 0;
+    render_output_size(renderer, &w, &h);
+    view.canvas = {w, h, NdsCanvasFit::Adaptive};
+    view.layout = nds_canvas_layout(view.canvas, w, h);
+    if (g_pad_pointer.on && !g_host_menu->is_open()) draw_pad_pointer(view, h);
+    if (g_host_menu->is_open()) {
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 120);
+        fill_rect(view, SDL_Rect{0, 0, w, h});
+        draw_host_menu_surface(view, g_host_menu_panel, g_host_menu->render(w, h));
+    }
+    draw_host_menu_surface(view, g_host_menu_toast, g_host_menu->render_toast(w, h));
 }
 
 // ---- Title plugin presentation (plugin_api/nds_title_plugin.h) ----------
@@ -3306,6 +3633,7 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
             if(placement.main_screen==0)pointer();
             draw_savestate_notice(view, presentation.pip?(placement.main_screen?bottom_rect:top_rect):bottom_rect, savestate_notice);
         }
+        draw_host_menu(presentation);
         ticks.draw += SDL_GetPerformanceCounter() - start;
         start = SDL_GetPerformanceCounter();
         review_present_renderer(renderer,0);
@@ -3341,7 +3669,6 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     g_frontend_thread = std::this_thread::get_id();
     NdsFrontendOptions options = initial_options;
     if (nds_frontend_owner_review_enabled()) options.start_paused = true;
-    NdsSharedInputEvents input_events;
     SDL_SetMainReady();
     // SDL_INIT_TIMER matters on Windows: it raises the OS timer resolution
     // to 1 ms (SDL_HINT_TIMER_RESOLUTION default). Without it SDL_Delay(1)
@@ -3630,6 +3957,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             std::fprintf(stderr, "[sdl] audio driver: %s, output muted: %s\n",
                 SDL_GetCurrentAudioDriver(), audio_queue.output_muted ? "yes" : "no");
     }
+    set_audio_volume(audio, audio_queue, options.volume);
     HostMic host_mic;
     if (options.host_microphone) {
         if (open_host_mic(host_mic))
@@ -3641,14 +3969,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
 
     std::fprintf(stderr,
         "[sdl] controls: gamepad=Player 1 | bottom mouse=touch | "
-        "hold End=close the lid | hold M=blow into the mic | Esc=settings%s\n",
-        options.tab_turbo ? " | hold Tab=turbo" : "");
-    std::fputs("[sdl] keyboard:", stderr);
-    for (size_t row = 0; row < options.keyboard_bindings.size(); ++row)
-        std::fprintf(stderr, " %s=%s", kNdsButtonNames[row],
-            options.keyboard_bindings[row] ? SDL_GetScancodeName(
-                static_cast<SDL_Scancode>(options.keyboard_bindings[row])) : "None");
-    std::fputc('\n', stderr);
+        "Esc=menu (its Controls page lists and changes the rest)\n");
     if (options.relative_mouse_touch) {
         std::fprintf(stderr,
             "[sdl] relative mouse: click game screen to capture; "
@@ -3740,6 +4061,81 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     uint16_t stick_pressed = 0;
     // Mouse buttons held, for a title plugin (NDS_MOUSE_*).
     uint8_t plugin_mouse_buttons = 0;
+    // Every action and what does it: the title plugin's first, then the
+    // runner's, then the DS buttons.
+    NdsInputActions actions;
+    actions.set_key_names(
+        [](int code) -> std::string {
+            const char* name = SDL_GetScancodeName(static_cast<SDL_Scancode>(code));
+            return name ? name : "";
+        },
+        [](const std::string& name) {
+            return static_cast<int>(SDL_GetScancodeFromName(name.c_str()));
+        });
+    for (int i = 0; i < nds_title_plugin_action_count(); ++i) {
+        const NdsTitleAction* a = nds_title_plugin_action(i);
+        actions.add({NdsInputAction::Plugin, i, std::string("plugin.") + a->key,
+                     a->section, a->label, {}, {}}, a->binding ? a->binding : "");
+    }
+    {
+        auto host = [&](NdsHostAction action, const char* id, const char* label,
+                        const char* binding) {
+            actions.add({NdsInputAction::Host, static_cast<int>(action), id, "System",
+                         label, {}, {}}, binding);
+        };
+        host(NdsHostAction::Menu, "menu", "This menu (also Esc)", "||back|");
+        host(NdsHostAction::PointerClick, "pointer_click", "Pad pointer: click",
+             "||a|righttrigger");
+        host(NdsHostAction::PointerToggle, "pointer", "Pad pointer: show / hide",
+             "||rightstick|");
+        host(NdsHostAction::Blow, "blow", "Blow into the microphone (hold)", "M|||");
+        host(NdsHostAction::Lid, "lid", "Close the lid (hold)", "End|||");
+        host(NdsHostAction::Screenshot, "screenshot", "Screenshot", "Insert|||");
+        host(NdsHostAction::Turbo, "turbo", "Fast forward (hold)",
+             options.tab_turbo ? "Tab|||" : "");
+        for (size_t row = 0; row < kNdsButtonNames.size(); ++row) {
+            NdsInputAction a;
+            a.kind = NdsInputAction::DsButton;
+            while (!(kNdsButtonMasks[row] >> a.index & 1u)) ++a.index;
+            a.id = binding_name_lower(kNdsButtonNames[row]);
+            a.section = "DS buttons";
+            a.label = kNdsButtonNames[row];
+            // The pad's View button opens the menu: Select goes to a stick.
+            const int pad = row == 11 ? 8 : kNdsDefaultPad[row];
+            actions.add(a, std::string(SDL_GetScancodeName(
+                               static_cast<SDL_Scancode>(kNdsDefaultKeys[row]))) +
+                               "||" + nds_pad_code_name(pad) + "|");
+        }
+        auto apply = [&](const auto& bindings, bool as_default) {
+            for (const auto& [id, text] : bindings) {
+                const int at = actions.find(id);
+                if (text.empty()) continue;  // back to the default
+                if (at < 0 || !actions.parse(at, text, as_default))
+                    std::fprintf(stderr, "[sdl] ignored binding %s = %s\n",
+                                 id.c_str(), text.c_str());
+            }
+        };
+        apply(options.control_defaults, true);
+        apply(options.control_bindings, false);
+        // A launcher's own table (--keyboard-bindings, --gamepad-bindings).
+        for (size_t row = 0; row < kNdsButtonNames.size(); ++row) {
+            const int at = actions.find(binding_name_lower(kNdsButtonNames[row]));
+            if (options.keyboard_bindings != kNdsDefaultKeys) {
+                actions.bind(at, 1, 0);
+                actions.bind(at, 0, options.keyboard_bindings[row]);
+            }
+            if (options.custom_gamepad_bindings) {
+                actions.bind(at, 3, 0);
+                actions.bind(at, 2, options.gamepad_bindings[row]);
+            }
+        }
+    }
+    bool pad_in_use = false;       // the last input came from the pad
+    bool lid_held = false, blow_held = false, pointer_toggle_held = false;
+    bool pointer_flip = false;     // the player turned the pointer on or off
+    int pointer_wanted = 0;
+    std::array<bool, NdsInputActions::kPadCodes> pad_axis_held{};
+    uint64_t pointer_ticks = 0;
     auto publish_keys = [&]() {
         uint16_t pressed = static_cast<uint16_t>(
             keyboard_pressed | controller_pressed | mouse_pressed |
@@ -3766,7 +4162,15 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     static const char* const runtime_off_on_choices[] = {"Off", "On"};
     static const char* const runtime_texture_sampling_choices[] = {
         "Nearest", "Filtered"};
-    static const RecompRuntimeUiItem runtime_menu_items[] = {
+    static const char* const runtime_resolution_choices[] = {
+        "1x (DS)", "2x", "3x", "4x", "5x", "6x", "8x", "10x", "12x"};
+    static const int runtime_resolution_values[] = {1, 2, 3, 4, 5, 6, 8, 10, 12};
+    // -1: off, 0: only when closing, else minutes.
+    static const char* const runtime_autosave_choices[] = {
+        "Off", "When closing", "Every 2 minutes", "Every 5 minutes", "Every 10 minutes",
+        "Every 15 minutes"};
+    static const int runtime_autosave_values[] = {-1, 0, 2, 5, 10, 15};
+    static const RecompRuntimeUiItem runtime_own_items[] = {
         {kRuntimeScreenLayoutKey, "Display", "Screen layout",
          "Book turns screens for sideways play.",
          RECOMP_RUNTIME_UI_CHOICE, 0, 4, 1, runtime_layout_choices, 5,
@@ -3795,13 +4199,39 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         {kRuntimeScreenGapSizeKey, "Display", "Gap size",
          "Lines, 1 to 192. The console's: 88.",
          RECOMP_RUNTIME_UI_INT, nds_screen_gap_size(0), nds_screen_gap_size(1000), 1, nullptr, 0, nullptr},
+        {kRuntimeFullscreenKey, "Display", "Fullscreen",
+         "Alt+Enter switches it too.",
+         RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr},
+        {kRuntimeResolutionKey, "Display", "3D resolution",
+         "Times the DS's own. Higher is sharper and slower.",
+         RECOMP_RUNTIME_UI_CHOICE, 1, 12, 1, runtime_resolution_choices, 9,
+         runtime_resolution_values},
+        {kRuntimeVolumeKey, "Sound", "Volume", "",
+         RECOMP_RUNTIME_UI_INT, 0, 100, 5, nullptr, 0, nullptr},
+        {kRuntimeAutosaveKey, "Game", "Autosave",
+         "While playing, in new places and when closing. Load state > Autosave goes back.",
+         RECOMP_RUNTIME_UI_CHOICE, -1, 15, 1, runtime_autosave_choices, 6,
+         runtime_autosave_values},
         {kRuntimeResumeKey, "System", "Resume game",
          "Close settings and return to the game.",
          RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, nullptr, 0, nullptr},
         {kRuntimeQuitKey, "System", "Quit",
-         "Close the runner.",
+         "Close the game.",
          RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, nullptr, 0, nullptr},
     };
+    // The title plugin's options join them.
+    std::vector<RecompRuntimeUiItem> runtime_menu_items(
+        std::begin(runtime_own_items), std::end(runtime_own_items));
+    std::vector<std::string> runtime_plugin_keys(
+        static_cast<size_t>(nds_title_plugin_option_count()));
+    for (int i = 0; i < nds_title_plugin_option_count(); ++i) {
+        const NdsTitleOption* o = nds_title_plugin_option(i);
+        runtime_plugin_keys[i] = std::string(kRuntimePluginPrefix) + o->key;
+        runtime_menu_items.push_back(
+            {runtime_plugin_keys[i].c_str(), o->section, o->label,
+             o->description, RECOMP_RUNTIME_UI_CHOICE, 0, o->count - 1, 1,
+             o->choices, static_cast<size_t>(o->count), nullptr});
+    }
     RecompRuntimeUiConfig runtime_menu_config{};
 #if defined(NDS_PLATFORM_EXTENSION)
     runtime_menu_config.title = "Settings";
@@ -3810,9 +4240,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         ? "Nintendo DS" : options.game_title.c_str();
 #endif
     runtime_menu_config.subtitle = "Runtime Settings";
-    runtime_menu_config.items = runtime_menu_items;
-    runtime_menu_config.item_count =
-        sizeof(runtime_menu_items) / sizeof(runtime_menu_items[0]);
+    runtime_menu_config.items = runtime_menu_items.data();
+    runtime_menu_config.item_count = runtime_menu_items.size();
     runtime_menu_config.callbacks.context = &runtime_menu_state;
     runtime_menu_config.callbacks.get_value = runtime_menu_get_value;
     runtime_menu_config.callbacks.set_value = runtime_menu_set_value;
@@ -4120,6 +4549,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     uint64_t fps_frames = 0;
     uint64_t fps_start = SDL_GetPerformanceCounter();
     const uint64_t frequency = SDL_GetPerformanceFrequency();
+    uint64_t savestate_notice_until = 0;
     // Host cadence wherever no audio queue paces the loop: paused re-presents
     // and sessions without an audio device. One DS frame is
     // kSystemCyclesPerFrame cycles of the system clock, kept as an exact ratio.
@@ -4168,13 +4598,162 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     auto clear_tab_turbo = [&]() {
         if (options.tab_turbo) turbo_pressed = false;
     };
+    {
+        const char* base = SDL_GetBasePath();
+        const std::string fonts = std::string(base ? base : "") + "fonts/";
+#if !defined(NDS_HAVE_SDL3)
+        SDL_free(const_cast<char*>(base));
+#endif
+        g_host_menu = std::make_unique<HostMenu>();
+        if (!g_host_menu->init(&runtime_menu_config, fonts + "LatoLatin-Regular.ttf",
+                               fonts + "LatoLatin-Bold.ttf") &&
+            !g_host_menu->init(&runtime_menu_config, "C:\\Windows\\Fonts\\segoeui.ttf",
+                               "C:\\Windows\\Fonts\\segoeuib.ttf")) {
+            g_host_menu.reset();
+            std::fprintf(stderr, "[sdl] no menu font; using the built-in menu\n");
+        } else {
+            g_host_menu->enable_states(!options.savestate_directory.empty());
+            g_host_menu->enable_chapters(nds_title_plugin_has_chapters());
+        }
+    }
+    // The window menu where it can be drawn, else the shared one.
+    auto host_menu_open = [&]() { return g_host_menu && g_host_menu->is_open(); };
     auto runtime_menu_open = [&]() {
-        return runtime_ui && recomp_runtime_ui_is_open(runtime_ui);
+        return host_menu_open() ||
+               (runtime_ui && recomp_runtime_ui_is_open(runtime_ui));
+    };
+    auto runtime_menu_input = [&](RecompRuntimeUiInput input, bool pressed,
+                                  bool repeat) {
+        if (host_menu_open() || (host_menu_usable(presentation) &&
+                                 !recomp_runtime_ui_is_open(runtime_ui)))
+            return g_host_menu->input(input, pressed, repeat);
+        return runtime_ui && recomp_runtime_ui_handle_input(
+                                 runtime_ui, input, pressed, repeat) != 0;
+    };
+    // Which pad is in hand, for what the hints call its buttons.
+    auto pad_style = [&]() {
+        if (!controller) return NdsPadStyle::Xbox;
+#if defined(NDS_HAVE_SDL3)
+        switch (SDL_GetGamepadType(controller)) {
+        case SDL_GAMEPAD_TYPE_PS3:
+        case SDL_GAMEPAD_TYPE_PS4:
+        case SDL_GAMEPAD_TYPE_PS5: return NdsPadStyle::PlayStation;
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: return NdsPadStyle::Nintendo;
+        default: return NdsPadStyle::Xbox;
+        }
+#else
+        switch (SDL_GameControllerGetType(controller)) {
+        case SDL_CONTROLLER_TYPE_PS3:
+        case SDL_CONTROLLER_TYPE_PS4:
+        case SDL_CONTROLLER_TYPE_PS5: return NdsPadStyle::PlayStation;
+        case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO: return NdsPadStyle::Nintendo;
+        default: return NdsPadStyle::Xbox;
+        }
+#endif
+    };
+    auto binding_label = [&](const NdsInputAction& a, int column) -> std::string {
+        const int code = a.bind[column];
+        if (!code) return {};
+        if (column >= NdsInputActions::kKeyColumns)
+            return nds_pad_code_label(code, pad_style());
+        const char* name = SDL_GetScancodeName(static_cast<SDL_Scancode>(code));
+        return name && *name ? name : "Key " + std::to_string(code);
+    };
+    auto refresh_action_labels = [&]() {
+        std::vector<std::string> labels(
+            static_cast<size_t>(nds_title_plugin_action_count()));
+        for (const NdsInputAction& a : actions.all()) {
+            int first = pad_in_use ? 2 : 0;
+            if (a.kind != NdsInputAction::Plugin) {
+                if (!a.bind[first] && !a.bind[first + 1]) first = 0;
+                nds_title_plugin_set_control_label(
+                    a.id, binding_label(a, a.bind[first] ? first : first + 1), first == 2);
+                continue;
+            }
+            labels[a.index] = binding_label(a, a.bind[first] ? first : first + 1);
+        }
+        nds_title_plugin_set_action_labels(std::move(labels), pad_in_use);
+    };
+    auto refresh_bindings = [&]() {
+        refresh_action_labels();
+        if (!g_host_menu) return;
+        std::vector<HostMenuBinding> lines;
+        for (const NdsInputAction& a : actions.all()) {
+            HostMenuBinding line{a.section, a.label, {}};
+            for (int c = 0; c < NdsInputActions::kColumns; ++c)
+                line.cells[c] = binding_label(a, c);
+            lines.push_back(std::move(line));
+        }
+        g_host_menu->set_bindings(std::move(lines));
+    };
+    refresh_bindings();
+    auto set_pad_in_use = [&](bool pad) {
+        if (pad == pad_in_use) return;
+        pad_in_use = pad;
+        refresh_action_labels();
+#if defined(NDS_HAVE_SDL3)
+        if (pad) SDL_HideCursor();
+        else SDL_ShowCursor();
+#else
+        SDL_ShowCursor(pad ? SDL_DISABLE : SDL_ENABLE);
+#endif
+    };
+    bool screenshot_held = false, screenshot_wanted = false;
+    // What is held, to everything that acts on it.
+    auto sync_actions = [&]() {
+        keyboard_pressed = mph_prime_active() ? 0 : actions.ds_keys(false);
+        controller_pressed = actions.ds_keys(true);
+        nds_title_plugin_latch_actions(actions.plugin_held());
+        const bool lid = actions.host_held(NdsHostAction::Lid);
+        if (lid != lid_held) nds_set_lid_closed(lid);
+        lid_held = lid;
+        const bool blow = actions.host_held(NdsHostAction::Blow);
+        if (blow != blow_held) nds_mic_set_blow(blow);
+        blow_held = blow;
+        turbo_pressed = actions.host_held(NdsHostAction::Turbo);
+        const bool screenshot = actions.host_held(NdsHostAction::Screenshot);
+        if (screenshot && !screenshot_held) screenshot_wanted = true;
+        screenshot_held = screenshot;
+        const bool toggle = actions.host_held(NdsHostAction::PointerToggle);
+        if (toggle && !pointer_toggle_held) pointer_flip = !pointer_flip;
+        pointer_toggle_held = toggle;
+        publish_keys();
+    };
+    // The cell the Controls page waits for. False: not for this device.
+    uint64_t capture_until = 0;
+    unsigned capture_row = 0;
+    int capture_column = 0;
+    auto end_capture = [&]() {
+        if (g_host_menu) g_host_menu->set_capturing(false);
+        capture_until = 0;
+    };
+    auto save_binding = [&](int action) {
+        runtime_menu_state.unsaved.emplace_back(
+            "bind." + actions.all()[action].id,
+            actions.is_default(action) ? "" : actions.format(action));
+    };
+    auto capture_input = [&](int code, bool pad) {
+        if (!g_host_menu || !g_host_menu->capturing() || !code ||
+            pad != (capture_column >= NdsInputActions::kKeyColumns))
+            return false;
+        const int lost = actions.bind(static_cast<int>(capture_row), capture_column, code);
+        save_binding(static_cast<int>(capture_row));
+        if (lost >= 0) {
+            save_binding(lost);
+            g_host_menu->set_toast("Taken from: " + actions.all()[lost].label);
+            savestate_notice_until = SDL_GetPerformanceCounter() + frequency * 4u;
+        }
+        runtime_menu_save(&runtime_menu_state);
+        end_capture();
+        refresh_bindings();
+        return true;
     };
     auto clear_gameplay_input_for_runtime_menu = [&]() {
         release_relative_mouse();
-        keyboard_pressed = 0;
-        controller_pressed = 0;
+        actions.release_keys();
+        actions.release_pad();
+        pad_axis_held.fill(false);
+        sync_actions();
         stick_pressed = 0;
         mouse_pressed = 0;
         mph_prime_pressed = 0;
@@ -4221,10 +4800,96 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         std::fprintf(stderr, "[sdl] layout=%s\n",
                      nds_screen_layout_name(options.screen_layout));
     };
+    // What the savestate pages show, read from the slots' files.
+    NdsChapterReplay replay(options.savestate_directory);
+    auto refresh_state_slots = [&]() {
+        if (!g_host_menu || options.savestate_directory.empty()) return;
+        std::vector<HostMenuSlot> slots;
+        auto add = [&](unsigned slot, const std::string& name, bool target) {
+            HostMenuSlot s;
+            s.slot = slot;
+            s.name = name;
+            s.save_target = target;
+            const NdsSavestateSlotMetadata meta =
+                nds_savestate_slot_metadata(options.savestate_directory, slot);
+            s.exists = meta.exists;
+            if (s.exists) {
+                const NdsSavestateSlotLabel label = nds_savestate_slot_read_label(
+                    options.savestate_directory, slot);
+                s.title = label.title;
+                const std::time_t when =
+                    static_cast<std::time_t>(meta.modified_unix_seconds);
+                char text[32] = {};
+                if (const std::tm* local = std::localtime(&when))
+                    std::strftime(text, sizeof(text), "%b %d %H:%M", local);
+                s.detail = text;
+                if (!label.build_id.empty() &&
+                    label.build_id != options.savestate_build_id)
+                    s.detail += "  (older version)";
+                s.picture = ui::read_picture(
+                    nds_savestate_slot_picture_path(options.savestate_directory, slot),
+                    &s.picture_w, &s.picture_h);
+            }
+            slots.push_back(std::move(s));
+        };
+        add(NDS_SAVESTATE_SLOT_AUTO, "Autosave", false);
+        add(NDS_SAVESTATE_SLOT_AUTO_PREVIOUS, "Earlier autosave", false);
+        add(NDS_SAVESTATE_SLOT_UNDO, "Before loading", false);
+        if (nds_title_plugin_has_chapters()) {
+            if (replay.can_return()) {
+                add(NDS_SAVESTATE_SLOT_RETURN, "Your place", false);
+                slots.back().chapter = slots.back().own_line = true;
+            }
+            for (unsigned n = 1; n <= NDS_SAVESTATE_CHAPTER_COUNT; ++n) {
+                const unsigned slot = NDS_SAVESTATE_SLOT_CHAPTERS + n;
+                if (!nds_savestate_slot_metadata(options.savestate_directory, slot).exists)
+                    continue;
+                add(slot, "Kept", false);
+                slots.back().chapter = true;
+            }
+        }
+        for (unsigned slot = 1; slot <= NDS_SAVESTATE_SLOT_COUNT; ++slot)
+            add(slot, "Slot " + std::to_string(slot), true);
+        g_host_menu->set_slots(std::move(slots));
+    };
+    auto refresh_achievements = [&]() {
+        if (!g_host_menu) return;
+        std::vector<HostMenuAchievement> list;
+        for (const NdsTitleAchievement& a : nds_title_plugin_achievements()) {
+            char when[32] = {};
+            const std::time_t at = static_cast<std::time_t>(a.earned_at);
+            if (at > 0)
+                if (const std::tm* local = std::localtime(&at))
+                    std::strftime(when, sizeof(when), "%b %d, %Y", local);
+            list.push_back({a.title, a.detail, a.earned != 0, when, a.have, a.need});
+        }
+        g_host_menu->set_achievements(std::move(list));
+    };
     auto finish_runtime_menu_input = [&](bool was_open) {
         if (runtime_menu_state.close_requested) {
             runtime_menu_state.close_requested = false;
             if (runtime_ui) recomp_runtime_ui_close(runtime_ui);
+            if (g_host_menu) g_host_menu->close();
+        }
+        if (runtime_menu_state.fullscreen_changed) {
+            runtime_menu_state.fullscreen_changed = false;
+            if (!set_window_fullscreen(presentation.windows[0], options.fullscreen))
+                std::fprintf(stderr, "[sdl] fullscreen failed: %s\n", SDL_GetError());
+        }
+        if (runtime_menu_state.volume_changed) {
+            runtime_menu_state.volume_changed = false;
+            set_audio_volume(audio, audio_queue, options.volume);
+        }
+        if (runtime_menu_state.resolution_changed) {
+            runtime_menu_state.resolution_changed = false;
+            if (!nds_gpu3d_change_internal_scale(options.internal_resolution)) {
+                std::fprintf(stderr, "[sdl] 3D resolution %ux failed\n",
+                             static_cast<unsigned>(options.internal_resolution));
+                options.internal_resolution = nds_gpu3d_internal_scale();
+            }
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+            nds_gpu2d_set_hd_capture(nds_gpu3d_compute_output_texture_hires() != 0u);
+#endif
         }
         if (runtime_menu_state.textures_changed) {
             runtime_menu_state.textures_changed = false;
@@ -4238,8 +4903,17 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             runtime_menu_state.layout_changed = false;
             apply_screen_layout();
         }
-        if (!was_open && runtime_menu_open())
+        if (!was_open && runtime_menu_open()) {
             clear_gameplay_input_for_runtime_menu();
+            nds_title_plugin_release_keys();
+            if (host_menu_open()) {
+                runtime_menu_state.preview_frames = 0;
+                // The card picture of a state saved from here.
+                g_window_shot.wanted = true;
+                refresh_state_slots();
+                refresh_achievements();
+            }
+        }
     };
     uint32_t audio_pace_floor = kAudioQueueFrames;
     uint32_t audio_min_queue = std::numeric_limits<uint32_t>::max();
@@ -4350,11 +5024,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     uint64_t last_underrun_frame = 0;
     const uint64_t soak_start = SDL_GetPerformanceCounter();
     std::string savestate_notice;
-    uint64_t savestate_notice_until = 0;
 
     // After a savestate load (F-key slot or --load-state): caches and
     // live input come back to the host.
-    auto after_state_load = [&]() {
+    auto host_input_after_load = [&]() {
         blend_cache.valid = false;
         // A load re-primes the machine, so it also opens a new
         // digest epoch: it is the only alignment point two
@@ -4374,6 +5047,39 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             nds_set_touch(0, 0, false);
         }
     };
+    auto after_state_load = [&]() {
+        host_input_after_load();
+        nds_savestate_forget_moments();
+        nds_title_plugin_note_restored(NDS_RESTORED_STATE);
+    };
+    // The moments a title plugin keeps and goes back to.
+    auto serve_moments = [&]() {
+        const NdsSavestateIdentity identity{options.savestate_build_id,
+                                            options.savestate_rom_sha1};
+        const uint64_t begin = SDL_GetPerformanceCounter();
+        auto ms = [&] {
+            return 1000.0 * static_cast<double>(SDL_GetPerformanceCounter() - begin) /
+                   static_cast<double>(frequency);
+        };
+        std::string error;
+        const uint32_t keep = nds_title_plugin_take_keep_moment();
+        if (const uint32_t id = nds_title_plugin_take_go_back()) {
+            const bool ok = nds_savestate_return_to_moment(id, identity, &error);
+            if (ok) {
+                nds_savestate_reset_host_history();
+                host_input_after_load();
+                nds_title_plugin_note_restored(id);
+            }
+            std::fprintf(stderr, "[savestate] back to moment %u: %s (%.1f ms)\n", id,
+                         ok ? "done" : error.c_str(), ms());
+        } else if (keep) {
+            const bool ok = nds_savestate_keep_moment(keep, identity, &error);
+            if (!ok || std::getenv("NDS_DEBUG_MOMENTS"))
+                std::fprintf(stderr, "[savestate] moment %u: %s (%.1f ms, %.1f MB kept)\n",
+                             keep, ok ? "kept" : error.c_str(), ms(),
+                             static_cast<double>(nds_savestate_moment_bytes()) / 1048576.0);
+        }
+    };
     if (!options.startup_state_path.empty()) {
         std::string error;
         const bool loaded =
@@ -4390,9 +5096,33 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             after_state_load();
         }
     }
+    if (options.continue_autosave && options.startup_state_path.empty() &&
+        !options.savestate_directory.empty()) {
+        // The earlier one when the newest is missing or cannot be read.
+        bool tried = false, loaded = false;
+        for (const unsigned slot : {NDS_SAVESTATE_SLOT_AUTO, NDS_SAVESTATE_SLOT_AUTO_PREVIOUS}) {
+            if (loaded ||
+                !nds_savestate_slot_metadata(options.savestate_directory, slot).exists)
+                continue;
+            tried = true;
+            const NdsSavestateSlotResult result = nds_savestate_slot_execute(
+                options.savestate_directory,
+                {options.savestate_build_id, options.savestate_rom_sha1},
+                {NdsSavestateSlotAction::Load, slot, {true, true}});
+            std::fprintf(stderr, "[savestate] continue: %s\n", result.message.c_str());
+            loaded = result.success;
+            if (loaded) replay.loaded(slot);
+        }
+        if (loaded) after_state_load();
+        else if (tried && host_menu_usable(presentation)) {
+            g_host_menu->set_toast("The autosave could not be loaded: started from the title");
+            savestate_notice_until = SDL_GetPerformanceCounter() + frequency * 8u;
+        }
+    }
     auto show_savestate_result = [&](const NdsSavestateSlotResult& result) {
-        savestate_notice = result.message;
         savestate_notice_until = SDL_GetPerformanceCounter() + frequency * 4u;
+        if (host_menu_usable(presentation)) g_host_menu->set_toast(result.message);
+        else savestate_notice = result.message;
         std::fprintf(stderr, "[savestate] %s\n", result.message.c_str());
         // A queued capture is not reported as a successfully committed save.
         if (!result.pending) nds_diagnostics_note_savestate(
@@ -4402,7 +5132,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     auto finish_pending_save = [&](bool wait) {
         if (wait) nds_savestate_wait_for_pending_save();
         NdsSavestateSlotResult completed{};
-        if (nds_savestate_slot_poll_save(&completed)) show_savestate_result(completed);
+        if (!nds_savestate_slot_poll_save(&completed)) return;
+        // An autosave during play says nothing unless it failed.
+        if ((completed.command.slot == NDS_SAVESTATE_SLOT_AUTO ||
+             nds_savestate_slot_is_chapter(completed.command.slot)) && completed.success)
+            std::fprintf(stderr, "[savestate] %s\n", completed.message.c_str());
+        else show_savestate_result(completed);
     };
 
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
@@ -4514,6 +5249,238 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             clear_gameplay_input_for_runtime_menu();mouse_down=false;touch_release_pending=false;touch_frames_held=0;
         },review_capture,[&]{return g_capture.opt.enabled;},presentation.separate);
 #endif
+    NdsAutosaveClock autosave_clock;
+    // Time played, in 60ths of a second, whatever the frame rate.
+    double played = 0.0;
+    uint64_t played_counter = SDL_GetPerformanceCounter(), autosave_looked = 0,
+             replay_looked = 0;
+    auto played_ticks = [&] { return static_cast<uint64_t>(played); };
+    unsigned picture_slot = 0;  // the next shot is this state's
+    std::future<void> picture_job;
+    NdsTitleChapter chapter_due;  // to be kept as soon as a state may be
+    unsigned chapter_kept = 0;    // the slot its picture still goes to
+    // Label and picture for a state just written: the menu's picture was
+    // taken as it opened; without a menu, one more present takes it.
+    auto annotate_state = [&](unsigned slot) {
+        if (!host_menu_usable(presentation)) return;
+        nds_savestate_slot_write_label(
+            options.savestate_directory, slot,
+            {nds_title_plugin_describe(), options.savestate_build_id, replay.active()});
+        if (!host_menu_open()) {
+            g_window_shot.wanted = true;
+            present_current();
+        }
+        const std::string path =
+            nds_savestate_slot_picture_path(options.savestate_directory, slot);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        if (!g_window_shot.pixels.empty())
+            nds_capture_write_png(path, g_window_shot.pixels.data(),
+                                  g_window_shot.w, g_window_shot.h);
+    };
+    auto autosave_allowed = [&]() {
+        return options.autosave && !g_capture.opt.enabled &&
+               host_menu_usable(presentation) && nds_title_plugin_describes() &&
+               !options.savestate_directory.empty();
+    };
+    // An autosave during play. The machine is copied here, between frames;
+    // its file is written by the savestate worker, and its picture, taken
+    // from the next frame presented anyway, by a thread of its own.
+    auto autosave_now = [&](const std::string& place) {
+        std::string error;
+        if (nds_savestate_check_eligibility(&error)) {
+            const uint64_t begin = SDL_GetPerformanceCounter();
+            nds_savestate_slot_keep_autosave(options.savestate_directory);
+            const NdsSavestateSlotResult result = nds_savestate_slot_request_save(
+                options.savestate_directory,
+                {options.savestate_build_id, options.savestate_rom_sha1},
+                {NdsSavestateSlotAction::Save, NDS_SAVESTATE_SLOT_AUTO, {}});
+            if (result.success) {
+                nds_savestate_slot_write_label(options.savestate_directory,
+                                               NDS_SAVESTATE_SLOT_AUTO,
+                                               {place, options.savestate_build_id, replay.active()});
+                g_window_shot.wanted = true;
+                picture_slot = NDS_SAVESTATE_SLOT_AUTO;
+                autosave_clock.restart(played_ticks(), place);
+                std::fprintf(stderr, "[savestate] autosave: %s (%.1f ms)\n", place.c_str(),
+                             1000.0 * static_cast<double>(SDL_GetPerformanceCounter() - begin) /
+                                 static_cast<double>(frequency));
+                return;
+            }
+            error = result.message;
+        }
+        std::fprintf(stderr, "[savestate] autosave put off: %s\n", error.c_str());
+        autosave_clock.postpone(played_ticks());
+    };
+    auto write_slot_picture = [&]() {
+        const unsigned slot = std::exchange(picture_slot, 0u);
+        if (g_window_shot.pixels.empty()) return;
+        picture_job = std::async(
+            std::launch::async,
+            [path = nds_savestate_slot_picture_path(options.savestate_directory, slot),
+             pixels = g_window_shot.pixels, w = g_window_shot.w, h = g_window_shot.h] {
+                nds_capture_write_png(path, pixels.data(), w, h);
+            });
+    };
+    // The start of a chapter, when the title plugin says the game is at one:
+    // copied and written as an autosave is.
+    auto serve_chapters = [&]() {
+        NdsTitleChapter asked;
+        if (nds_title_plugin_take_chapter(&asked)) {
+            if (!asked.title.empty()) chapter_due = asked, chapter_kept = 0;
+            else if (chapter_kept == NDS_SAVESTATE_SLOT_CHAPTERS + asked.number && !picture_slot) {
+                g_window_shot.wanted = true;
+                picture_slot = chapter_kept;
+            }
+        }
+        if (!chapter_due.number || g_capture.opt.enabled || options.savestate_directory.empty() ||
+            !host_menu_usable(presentation) || !nds_savestate_check_eligibility(nullptr))
+            return;
+        const NdsTitleChapter chapter = std::exchange(chapter_due, {});
+        if (!replay.reached(chapter.number)) return;
+        finish_pending_save(true);
+        const unsigned slot = NDS_SAVESTATE_SLOT_CHAPTERS + chapter.number;
+        const NdsSavestateSlotResult result = nds_savestate_slot_request_save(
+            options.savestate_directory, {options.savestate_build_id, options.savestate_rom_sha1},
+            {NdsSavestateSlotAction::Save, slot, {}});
+        if (!result.success) {
+            std::fprintf(stderr, "[savestate] %s\n", result.message.c_str());
+            return;
+        }
+        nds_savestate_slot_write_label(options.savestate_directory, slot,
+                                       {chapter.title, options.savestate_build_id});
+        std::error_code ec;
+        std::filesystem::remove(nds_savestate_slot_picture_path(options.savestate_directory, slot), ec);
+        chapter_kept = slot;
+    };
+    // The window as shown, at its own size, into the player's folder.
+    auto take_screenshot = [&]() {
+        const std::string& settings = options.runtime_settings_path;
+        std::filesystem::path dir = options.screenshot_dir;
+        if (dir.empty())
+            dir = std::filesystem::path(settings).parent_path() / "screenshots";
+        if (g_host_menu) g_host_menu->set_toast("");
+        g_window_shot.wanted = g_window_shot.whole = true;
+        present_current();
+        g_window_shot.whole = false;
+        const std::time_t now = std::time(nullptr);
+        char name[40];
+        std::strftime(name, sizeof(name), "%Y%m%d-%H%M%S", std::localtime(&now));
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        std::filesystem::path file = dir / (std::string(name) + ".png");
+        for (int n = 2; std::filesystem::exists(file, ec); ++n)
+            file = dir / (std::string(name) + "-" + std::to_string(n) + ".png");
+        const bool saved = !g_window_shot.pixels.empty() &&
+            nds_capture_write_png(file.string(), g_window_shot.pixels.data(),
+                                  g_window_shot.w, g_window_shot.h);
+        std::fprintf(stderr, "[sdl] screenshot %s %s\n", saved ? "saved" : "failed:",
+                     file.string().c_str());
+        if (g_host_menu) {
+            g_host_menu->set_toast(saved ? "Screenshot saved" : "The screenshot could not be saved");
+            savestate_notice_until = SDL_GetPerformanceCounter() + frequency * 2u;
+        }
+    };
+    // A player's save or load, from an F-key or the menu. A load keeps the
+    // moment it leaves, so it can be undone, and the console's save memory.
+    auto run_state_command = [&](NdsSavestateSlotCommand command) {
+        const NdsSavestateIdentity identity{options.savestate_build_id,
+                                            options.savestate_rom_sha1};
+        const std::string& directory = options.savestate_directory;
+        NdsSavestateSlotResult result{};
+        if (command.action == NdsSavestateSlotAction::Load) {
+            finish_pending_save(true);
+            command.policy = {true, true};
+            // Opening a chapter keeps the place it is opened from.
+            if (nds_savestate_slot_is_chapter(command.slot) && !replay.active()) {
+                bool kept = false;
+                if (nds_title_plugin_describe().empty()) {
+                    kept = replay.keep_autosave();
+                } else {
+                    result = nds_savestate_slot_execute(
+                        directory, identity,
+                        {NdsSavestateSlotAction::Save, NDS_SAVESTATE_SLOT_RETURN, {}});
+                    kept = result.success;
+                    if (kept) annotate_state(NDS_SAVESTATE_SLOT_RETURN);
+                }
+                if (!kept) {
+                    std::fprintf(stderr, "[savestate] %s\n", result.message.c_str());
+                    result = {};
+                    result.command = command;
+                    result.message = "Your place could not be kept: the chapter was not opened";
+                    show_savestate_result(result);
+                    return false;
+                }
+            }
+            if (command.slot != NDS_SAVESTATE_SLOT_UNDO &&
+                nds_savestate_slot_metadata(directory, command.slot).exists) {
+                const NdsSavestateSlotResult kept = nds_savestate_slot_execute(
+                    directory, identity,
+                    {NdsSavestateSlotAction::Save, NDS_SAVESTATE_SLOT_UNDO, {}});
+                if (kept.success) annotate_state(NDS_SAVESTATE_SLOT_UNDO);
+                else std::fprintf(stderr, "[savestate] %s\n", kept.message.c_str());
+            }
+            result = nds_savestate_slot_execute(directory, identity, command);
+        } else {
+            if (autosave_clock.saved_since(played_ticks(), 120)) finish_pending_save(true);
+            result = nds_savestate_slot_request_save(directory, identity, command);
+            if (result.success) annotate_state(command.slot);
+        }
+        if (result.success && nds_savestate_slot_is_chapter(command.slot))
+            result.message += ". Back to your place: menu > Chapters";
+        show_savestate_result(result);
+        if (result.success && command.action == NdsSavestateSlotAction::Load) {
+            after_state_load();
+            replay.loaded(command.slot);
+            replay_looked = played_ticks();  // the plugin sees it a frame later
+            chapter_due = {};
+            chapter_kept = 0;
+            autosave_clock.restart(played_ticks(), nds_title_plugin_describe());
+        }
+        return result.success;
+    };
+    auto run_menu_request = [&]() {
+        if (!g_host_menu) return;
+        const HostMenuRequest request = g_host_menu->take_request();
+        if (request.kind == HostMenuRequest::None) return;
+        if (request.kind == HostMenuRequest::Bind) {
+            capture_row = request.slot;
+            capture_column = request.column;
+            capture_until = SDL_GetPerformanceCounter() + frequency * 6u;
+            g_host_menu->set_capturing(true);
+            return;
+        }
+        if (request.kind == HostMenuRequest::Unbind ||
+            request.kind == HostMenuRequest::ResetBindings) {
+            if (request.kind == HostMenuRequest::Unbind) {
+                actions.bind(static_cast<int>(request.slot), request.column, 0);
+                save_binding(static_cast<int>(request.slot));
+            } else {
+                std::vector<int> changed;
+                for (size_t i = 0; i < actions.all().size(); ++i)
+                    if (!actions.is_default(static_cast<int>(i)))
+                        changed.push_back(static_cast<int>(i));
+                actions.reset();
+                for (int i : changed) save_binding(i);
+            }
+            runtime_menu_save(&runtime_menu_state);
+            refresh_bindings();
+            return;
+        }
+        if (request.kind == HostMenuRequest::Delete) {
+            finish_pending_save(true);
+            nds_savestate_slot_remove(options.savestate_directory, request.slot);
+        } else {
+            const bool load = request.kind == HostMenuRequest::Load;
+            const bool done = run_state_command(
+                {load ? NdsSavestateSlotAction::Load : NdsSavestateSlotAction::Save,
+                 request.slot, {}});
+            if (load && done) g_host_menu->close();
+            // The card shows the file, so wait for it.
+            if (!load) finish_pending_save(true);
+        }
+        refresh_state_slots();
+    };
     bool audio_review_paused = false;
     while (running) {
         if (presentation.gap != options.gap_lines()) set_screen_gap(options.gap_lines());
@@ -4539,7 +5506,44 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
 #if NDS_STANDARD_REVIEW
         standard_review.poll();
 #endif
-        if (g_frontend_paused != audio_review_paused) {
+        serve_moments();
+        // The window menu holds the game, except for a few frames after a
+        // change so that it shows.
+        const bool held = g_frontend_paused || host_menu_open();
+        if (picture_slot && !g_window_shot.wanted) write_slot_picture();
+        serve_chapters();
+        {
+            const uint64_t now = SDL_GetPerformanceCounter();
+            const double seconds = static_cast<double>(now - played_counter) /
+                                   static_cast<double>(frequency);
+            played_counter = now;
+            if (!held) played += std::min(seconds, 0.25) * 60.0;
+        }
+        if (!held && played_ticks() - replay_looked >= 30) {
+            replay_looked = played_ticks();
+            if (replay.active() && nds_title_plugin_describe().empty()) replay.left();
+        }
+        if (!held && played_ticks() - autosave_looked >= 30 && autosave_allowed()) {
+            autosave_looked = played_ticks();
+            // The sticks press DS buttons without an event of their own here.
+            if (actions.ds_keys(true) || actions.plugin_held()) autosave_clock.input();
+            const std::string place = nds_title_plugin_describe();
+            if (autosave_clock.due(played_ticks(), place, options.autosave_minutes))
+                autosave_now(place);
+        }
+        if (g_host_menu && SDL_GetPerformanceCounter() >= savestate_notice_until) {
+            // The plugin's notices one by one, once the one on is over.
+            NdsTitleNotice notice;
+            if (nds_title_plugin_take_notice(&notice)) {
+                g_host_menu->set_toast(notice.title, notice.detail);
+                savestate_notice_until = SDL_GetPerformanceCounter() + frequency * 5u;
+            } else {
+                g_host_menu->set_toast("");
+            }
+        }
+        if (host_menu_open() && audio_queue_count(audio, audio_queue) > 0)
+            clear_audio_queue(audio, audio_queue);
+        if (held != audio_review_paused) {
             // Every previous producer was joined before this safe point.
             // Drop wall-clock audio backlog, then resume through the ordinary
             // short prebuffer rather than playing catch-up after a long pause.
@@ -4549,7 +5553,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             audio_started = false;
             audio_start_threshold = kAudioQueueFrames;
             audio_pace_floor = kAudioQueueFrames;
-            audio_review_paused = g_frontend_paused;
+            audio_review_paused = held;
             fps_frames = 0;
             fps_start = SDL_GetPerformanceCounter();
             g_pacing_previous_counter = 0;
@@ -4750,6 +5754,9 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         }
         SDL_Event event{};
         while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_KEYDOWN || event.type == SDL_MOUSEBUTTONDOWN ||
+                event.type == SDL_CONTROLLERBUTTONDOWN)
+                autosave_clock.input();
 #if defined(NDS_HAVE_COMPUTE_RENDERER) && defined(NDS_HAVE_SDL3)
             // SDL's D3D9 watcher marks resize pending; the next renderer call
             // executes its reset. Release all shared native references first,
@@ -4763,6 +5770,37 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 compute_failed=true;running=false;break;
             }
 #endif
+            if ((event.type == SDL_MOUSEMOTION && event.motion.which != kPadPointerMouse) ||
+                (event.type == SDL_MOUSEBUTTONDOWN && event.button.which != kPadPointerMouse))
+                set_pad_in_use(false);
+            if (host_menu_open()) {
+                // The menu has the mouse, in the window's pixels.
+                const bool button = event.type == SDL_MOUSEBUTTONDOWN ||
+                                    event.type == SDL_MOUSEBUTTONUP;
+                if (event.type == SDL_MOUSEBUTTONDOWN && g_host_menu->capturing()) {
+                    end_capture();
+                    continue;
+                }
+                if (button || event.type == SDL_MOUSEMOTION) {
+                    int ww = 0, wh = 0, pw = 0, ph = 0;
+                    SDL_GetWindowSize(presentation.windows[0], &ww, &wh);
+                    if (window_pixel_size(presentation, 0, &pw, &ph) && ww > 0 && wh > 0) {
+                        const float x = static_cast<float>(button ? event.button.x : event.motion.x);
+                        const float y = static_cast<float>(button ? event.button.y : event.motion.y);
+                        g_host_menu->pointer_move(x * pw / ww, y * ph / wh);
+                    }
+                    if (button && event.button.button == SDL_BUTTON_LEFT)
+                        g_host_menu->pointer_button(event.type == SDL_MOUSEBUTTONDOWN);
+                } else if (event.type == SDL_MOUSEWHEEL) {
+                    g_host_menu->wheel(sdl_event_wheel_y(event));
+                }
+                if (button || event.type == SDL_MOUSEMOTION ||
+                    event.type == SDL_MOUSEWHEEL) {
+                    run_menu_request();
+                    finish_runtime_menu_input(true);
+                    continue;
+                }
+            }
             convert_mouse_event_to_logical_coordinates(event, presentation);
             if (event.type == SDL_QUIT) {
                 release_relative_mouse();
@@ -4813,12 +5851,50 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 RecompRuntimeUiInput menu_input{};
                 const SDL_Scancode scancode = sdl_event_scancode(event);
                 const bool was_open = runtime_menu_open();
-                const bool known = runtime_menu_key_input(
-                    scancode, &menu_input);
-                if (known && runtime_ui &&
-                    recomp_runtime_ui_handle_input(
-                        runtime_ui, menu_input, event.type == SDL_KEYDOWN,
-                        event.key.repeat)) {
+                if (event.type == SDL_KEYDOWN && !event.key.repeat &&
+                    scancode == SDL_SCANCODE_RETURN && sdl_event_alt(event) &&
+                    !presentation.separate) {
+                    options.fullscreen = options.fullscreen == NdsFullscreenMode::Off
+                        ? NdsFullscreenMode::Borderless : NdsFullscreenMode::Off;
+                    runtime_menu_state.fullscreen_changed = true;
+                    runtime_menu_state.unsaved.emplace_back(
+                        "fullscreen",
+                        options.fullscreen == NdsFullscreenMode::Off ? "off" : "on");
+                    runtime_menu_save(&runtime_menu_state);
+                    finish_runtime_menu_input(was_open);
+                    continue;
+                }
+                if (event.type == SDL_KEYDOWN) set_pad_in_use(false);
+                if (host_menu_open() && g_host_menu->capturing()) {
+                    if (event.type == SDL_KEYDOWN && !event.key.repeat) {
+                        if (scancode == SDL_SCANCODE_ESCAPE) end_capture();
+                        else if (savestate_function_key(scancode)) {
+                            g_host_menu->set_toast("F1 to F12 load and save states");
+                            savestate_notice_until =
+                                SDL_GetPerformanceCounter() + frequency * 4u;
+                        } else capture_input(static_cast<int>(scancode), false);
+                    }
+                    continue;
+                }
+                if (host_menu_open()) {
+                    g_host_menu->set_pad(false);
+                    if (event.type == SDL_KEYDOWN) {
+                        if (scancode == SDL_SCANCODE_PAGEUP) g_host_menu->page(-1);
+                        if (scancode == SDL_SCANCODE_PAGEDOWN) g_host_menu->page(1);
+                        if (scancode == SDL_SCANCODE_DELETE && !event.key.repeat)
+                            g_host_menu->remove();
+                    }
+                }
+                bool known = runtime_menu_key_input(scancode, &menu_input);
+                if (!was_open && event.type == SDL_KEYDOWN &&
+                    actions.bound(NdsHostAction::Menu, static_cast<int>(scancode), false)) {
+                    known = true;
+                    menu_input = RECOMP_RUNTIME_UI_INPUT_TOGGLE;
+                }
+                if (known && runtime_menu_input(menu_input,
+                                                event.type == SDL_KEYDOWN,
+                                                event.key.repeat != 0)) {
+                    run_menu_request();
                     finish_runtime_menu_input(was_open);
                     // The menu has the keyboard now: nothing stays held
                     // for a title plugin.
@@ -4826,6 +5902,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     continue;
                 }
                 if (was_open) {
+                    run_menu_request();
                     finish_runtime_menu_input(was_open);
                     continue;
                 }
@@ -4843,23 +5920,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     function_key, sdl_event_shift(event), false,
                     &state_command);
                 if (state_shortcut) {
-                    if (state_command.action == NdsSavestateSlotAction::Load)
-                        finish_pending_save(true);
-                    const NdsSavestateSlotResult result =
-                        state_command.action == NdsSavestateSlotAction::Save ?
-                        nds_savestate_slot_request_save(
-                            options.savestate_directory,
-                            {options.savestate_build_id, options.savestate_rom_sha1},
-                            state_command) :
-                        nds_savestate_slot_execute(
-                            options.savestate_directory,
-                            {options.savestate_build_id, options.savestate_rom_sha1},
-                            state_command);
-                    show_savestate_result(result);
-                    if (result.success &&
-                        state_command.action ==
-                            NdsSavestateSlotAction::Load)
-                        after_state_load();
+                    run_state_command(state_command);
                 } else if (scancode == SDL_SCANCODE_ESCAPE) {
                     if (relative_mouse.captured() || virtual_stylus_active())
                         release_relative_mouse();
@@ -4870,20 +5931,9 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 } else if (process_mph_prime_key(
                                scancode, true, false)) {
                     // Consumed by the MPH-specific keyboard/mouse layer.
-                } else if (scancode == SDL_SCANCODE_END) {
-                    nds_set_lid_closed(true);
-                } else if (scancode == SDL_SCANCODE_M) {
-                    nds_mic_set_blow(true);   // held: blowing into the mic
-                } else if (options.tab_turbo &&
-                           scancode == SDL_SCANCODE_TAB) {
-                    turbo_pressed = true;
-                } else if (mph_prime_active()) {
-                    // Prime Controls replaces the normal keyboard keypad map;
-                    // unbound keys must not leak through as DS buttons.
-                } else if (const uint16_t bit = input_events.keyboard(options.keyboard_bindings, scancode)) {
+                } else if (actions.key(static_cast<int>(scancode), true)) {
                     ++host_key_presses;
-                    keyboard_pressed |= bit;
-                    publish_keys();
+                    sync_actions();
                 }
             }
             if (event.type == SDL_KEYUP && !event.key.repeat) {
@@ -4893,19 +5943,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 } else if (process_mph_prime_key(
                         scancode, false, false)) {
                     // Consumed by the MPH-specific keyboard/mouse layer.
-                } else if (scancode == SDL_SCANCODE_END) {
-                    nds_set_lid_closed(false);
-                } else if (scancode == SDL_SCANCODE_M) {
-                    nds_mic_set_blow(false);
-                } else if (options.tab_turbo &&
-                           scancode == SDL_SCANCODE_TAB) {
-                    turbo_pressed = false;
-                } else if (mph_prime_active()) {
-                    // See keydown path: ignore generic keyboard bindings
-                    // while the Prime Controls capture owns the keyboard.
-                } else if (const uint16_t bit = input_events.keyboard(options.keyboard_bindings, scancode)) {
-                    keyboard_pressed &= static_cast<uint16_t>(~bit);
-                    publish_keys();
+                } else if (actions.key(static_cast<int>(scancode), false)) {
+                    sync_actions();
                 }
             }
             if (event.type == SDL_CONTROLLERDEVICEADDED && !controller) {
@@ -4916,6 +5955,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     std::fprintf(stderr,
                                  "[sdl] Player 1 controller: %s\n",
                                  SDL_GameControllerName(controller));
+                    refresh_bindings();
                 }
             }
             if (event.type == SDL_CONTROLLERDEVICEREMOVED &&
@@ -4923,7 +5963,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 SDL_GameControllerClose(controller);
                 controller = nullptr;
                 controller_id = -1;
-                controller_pressed = 0;
+                actions.release_pad();
+                pad_axis_held.fill(false);
+                sync_actions();
+                set_pad_in_use(false);
                 // Pad-held Prime actions must not survive the device; the
                 // keyboard/mouse can re-press theirs on the next event.
                 clear_mph_prime_controls();
@@ -4936,15 +5979,41 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 const bool was_open = runtime_menu_open();
                 const auto button = static_cast<SDL_GameControllerButton>(
                     sdl_controller_button(event));
-                if (runtime_menu_controller_input(button, &menu_input) &&
-                    runtime_ui &&
-                    recomp_runtime_ui_handle_input(
-                        runtime_ui, menu_input,
-                        event.type == SDL_CONTROLLERBUTTONDOWN, false)) {
+                const int code = static_cast<int>(button) + 1;
+                if (event.type == SDL_CONTROLLERBUTTONDOWN) set_pad_in_use(true);
+                if (host_menu_open() && g_host_menu->capturing()) {
+                    if (event.type == SDL_CONTROLLERBUTTONDOWN &&
+                        !capture_input(code, true))
+                        end_capture();
+                    continue;
+                }
+                if (host_menu_open()) {
+                    g_host_menu->set_pad(true);
+                    if (event.type == SDL_CONTROLLERBUTTONDOWN) {
+                        if (button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER)
+                            g_host_menu->page(-1);
+                        if (button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)
+                            g_host_menu->page(1);
+                        if (button == SDL_CONTROLLER_BUTTON_X) g_host_menu->remove();
+                    }
+                }
+                // Closed, the menu has one button; open, that one closes it.
+                bool known = was_open &&
+                             runtime_menu_controller_input(button, &menu_input);
+                if (actions.bound(NdsHostAction::Menu, code, true)) {
+                    known = true;
+                    menu_input = RECOMP_RUNTIME_UI_INPUT_TOGGLE;
+                }
+                if (known &&
+                    runtime_menu_input(menu_input,
+                                       event.type == SDL_CONTROLLERBUTTONDOWN,
+                                       false)) {
+                    run_menu_request();
                     finish_runtime_menu_input(was_open);
                     continue;
                 }
                 if (was_open) {
+                    run_menu_request();
                     finish_runtime_menu_input(was_open);
                     continue;
                 }
@@ -4958,10 +6027,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 } else if (process_mph_prime_pad(MphPadInputKind::Button, button,
                                           true)) {
                     // Consumed by Prime Controls.
-                } else if (const uint16_t bit = input_events.gamepad(options.custom_gamepad_bindings
-                        ? options.gamepad_bindings : kNdsDefaultPad, button)) {
-                    controller_pressed |= bit;
-                    publish_keys();
+                } else if (actions.pad(static_cast<int>(button) + 1, true)) {
+                    sync_actions();
                 }
             }
             if (event.type == SDL_CONTROLLERBUTTONUP) {
@@ -4973,10 +6040,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 } else if (process_mph_prime_pad(MphPadInputKind::Button, button,
                                           false)) {
                     // Consumed by Prime Controls.
-                } else if (const uint16_t bit = input_events.gamepad(options.custom_gamepad_bindings
-                        ? options.gamepad_bindings : kNdsDefaultPad, button)) {
-                    controller_pressed &= static_cast<uint16_t>(~bit);
-                    publish_keys();
+                } else if (actions.pad(static_cast<int>(button) + 1, false)) {
+                    sync_actions();
                 }
             }
             if (runtime_menu_open() &&
@@ -5228,14 +6293,113 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // ── Gamepad dual-stick poll (once per shown frame) ───────────────
         mph_pad_frame_x = 0;
         mph_pad_frame_y = 0;
-        if (controller) {
+        if (capture_until && SDL_GetPerformanceCounter() >= capture_until) end_capture();
+        if (screenshot_wanted) {
+            screenshot_wanted = false;
+            if (!runtime_menu_open()) take_screenshot();
+        }
+        if (controller || g_debug_pad.used) {
+            auto axis = [&](int index) {
+                const float debug = g_debug_pad.axis[index];
+                return debug != 0.0f || !controller
+                    ? debug
+                    : SDL_GameControllerGetAxis(
+                          controller,
+                          static_cast<decltype(SDL_CONTROLLER_AXIS_LEFTX)>(index)) / 32767.0f;
+            };
             // Left stick -> D-pad, with hysteresis so a stick resting near
             // a threshold never flickers a direction.
-            const float lx = SDL_GameControllerGetAxis(
-                controller, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f;
-            const float ly = SDL_GameControllerGetAxis(
-                controller, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
+            float lx = axis(0), ly = axis(1);
             const bool menu_open = runtime_menu_open();
+            // Triggers and stick directions as buttons (the left stick is
+            // the D-pad's unless something is bound to it).
+            bool axis_changed = false;
+            for (int code = 100; code < NdsInputActions::kPadCodes; ++code) {
+                const float value = axis((code - 100) / 2) * ((code & 1) ? 1.0f : -1.0f);
+                const bool now = value > (pad_axis_held[code] ? 0.35f : 0.5f);
+                if (now == pad_axis_held[code]) continue;
+                pad_axis_held[code] = now;
+                if (now) set_pad_in_use(true);
+                if (menu_open) {
+                    if (now && code >= 104) capture_input(code, true);
+                    continue;
+                }
+                if (virtual_stylus_active() || mph_prime_controls_available) continue;
+                axis_changed |= actions.pad(code, now);
+            }
+            if (axis_changed) sync_actions();
+
+            // The pointer: where the title is played with the stylus, or as
+            // the player asks.
+            const int wanted = nds_title_plugin_pad_pointer();
+            if (wanted != pointer_wanted) pointer_flip = false;
+            pointer_wanted = wanted;
+            const bool pointer = pad_in_use && !menu_open && !presentation.separate &&
+                                 !virtual_stylus_active() && !mph_prime_controls_available &&
+                                 (wanted != NDS_POINTER_NONE) != pointer_flip;
+            const uint64_t ticks = SDL_GetPerformanceCounter();
+            const float seconds = std::min(
+                0.05f, static_cast<float>(ticks - pointer_ticks) / static_cast<float>(frequency));
+            pointer_ticks = ticks;
+            PadPointer& pp = g_pad_pointer;
+            if (pointer != pp.on) {
+                pp.on = pointer;
+                // It starts in the middle of the touch screen.
+                if (pointer) pp.x = pp.y = -1.0f;
+                actions.set_pad_pointer(pointer);
+                if (!pointer && pp.down) {
+                    push_pointer(presentation.window_ids[0], pp.x, pp.y, 0, true);
+                    pp.down = false;
+                }
+                sync_actions();
+            }
+            if (pointer) {
+                int ww = 0, wh = 0;
+                render_output_size(presentation.renderers[0], &ww, &wh);
+                float px = axis(2), py = axis(3);
+                if (wanted == NDS_POINTER_BOTH_STICKS) {
+                    px += lx;
+                    py += ly;
+                    lx = ly = 0.0f;
+                }
+                const float m = std::min(1.0f, std::sqrt(px * px + py * py));
+                const bool placed = pp.x >= 0 && pp.x < ww && pp.y >= 0 && pp.y < wh;
+                if (!placed) {
+                    const bool own = nds_title_plugin_presented();
+                    float sum_x = 0.0f, sum_y = 0.0f;
+                    int hits = 0;
+                    for (int gy = 0; gy < 24; ++gy)
+                        for (int gx = 0; gx < 32; ++gx) {
+                            const float wx = (gx + 0.5f) * ww / 32, wy = (gy + 0.5f) * wh / 24;
+                            float cx = wx, cy = wy;
+                            uint16_t tx = 0, ty = 0;
+                            if (!own)
+                                nds_window_point_to_canvas(presentation.canvases[0], ww, wh, ww,
+                                                           wh, wx, wy, &cx, &cy);
+                            if (!canvas_to_touch(cx, cy, touch_mapping, &tx, &ty)) continue;
+                            sum_x += wx;
+                            sum_y += wy;
+                            ++hits;
+                        }
+                    pp.x = hits ? sum_x / hits : ww * 0.5f;
+                    pp.y = hits ? sum_y / hits : wh * 0.5f;
+                }
+                if (m > 0.18f || !placed) {
+                    if (m > 0.18f) {
+                        const float t = (m - 0.18f) / 0.82f;
+                        const float rate = (0.25f * t + 0.75f * t * t * t) * wh * seconds /
+                                           std::sqrt(px * px + py * py);
+                        pp.x = std::clamp(pp.x + px * rate, 0.0f, ww - 1.0f);
+                        pp.y = std::clamp(pp.y + py * rate, 0.0f, wh - 1.0f);
+                    }
+                    push_pointer(presentation.window_ids[0], pp.x, pp.y, -1, true);
+                }
+                const bool click = actions.host_held(NdsHostAction::PointerClick);
+                if (click != pp.down) {
+                    pp.down = click;
+                    push_pointer(presentation.window_ids[0], pp.x, pp.y, click ? 1 : 0, true);
+                }
+            }
             if (menu_open) {
                 if (stick_pressed != 0) {
                     stick_pressed = 0;
@@ -5264,12 +6428,13 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                         runtime_stick_held = true;
                         runtime_stick_input = stick_input;
                         runtime_stick_frames = 0;
-                        recomp_runtime_ui_handle_input(
-                            runtime_ui, stick_input, 1, 0);
+                        if (host_menu_open()) g_host_menu->set_pad(true);
+                        runtime_menu_input(stick_input, true, false);
+                        finish_runtime_menu_input(true);
                     } else if (++runtime_stick_frames >= 18 &&
                                ((runtime_stick_frames - 18) % 5) == 0) {
-                        recomp_runtime_ui_handle_input(
-                            runtime_ui, stick_input, 1, 1);
+                        runtime_menu_input(stick_input, true, true);
+                        finish_runtime_menu_input(true);
                     }
                 } else {
                     runtime_stick_held = false;
@@ -5310,12 +6475,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 };
                 float sx[2] = {}, sy[2] = {};
                 if (!menu_open) {
-                    const float rx = SDL_GameControllerGetAxis(
-                        controller, SDL_CONTROLLER_AXIS_RIGHTX) / 32767.0f;
-                    const float ry = SDL_GameControllerGetAxis(
-                        controller, SDL_CONTROLLER_AXIS_RIGHTY) / 32767.0f;
                     dead_zone(lx, ly, &sx[0], &sy[0]);
-                    dead_zone(rx, ry, &sx[1], &sy[1]);
+                    if (!g_pad_pointer.on) dead_zone(axis(2), axis(3), &sx[1], &sy[1]);
                 }
                 nds_title_plugin_latch_sticks(sx[0], sy[0], sx[1], sy[1]);
             }
@@ -5542,28 +6703,6 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     nds_set_touch(128, 96, true);
             }
         }
-        if (options.custom_gamepad_bindings) {
-            // Button events handle digital bindings; poll signed axes here.
-            // Each row has one source, so clearing an axis row cannot release
-            // a different row's button. Keep host pointer/menu ownership.
-            uint16_t axis_rows = 0, axis_pressed = 0;
-            for (size_t row = 0; row < options.gamepad_bindings.size(); ++row) {
-                const int binding = options.gamepad_bindings[row];
-                if (binding < 100 || binding > 111) continue;
-                axis_rows |= kNdsButtonMasks[row];
-                if (!controller || runtime_menu_open() || virtual_stylus_active() ||
-                    mph_prime_controls_available) continue;
-                const int value = SDL_GameControllerGetAxis(controller,
-                    static_cast<decltype(SDL_CONTROLLER_AXIS_LEFTX)>((binding - 100) / 2));
-                if ((binding & 1) ? value > 16384 : value < -16384)
-                    axis_pressed |= kNdsButtonMasks[row];
-            }
-            const uint16_t next = (controller_pressed & ~axis_rows) | axis_pressed;
-            if (next != controller_pressed) {
-                controller_pressed = next;
-                publish_keys();
-            }
-        }
         if (g_capture.opt.enabled) {
             // Scripted input only: replaces whatever the (absent) desktop sent.
             g_capture_frame = static_cast<long>(shown_frames) + 1;
@@ -5580,7 +6719,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // Quit/control requests are resolved while the producer is joined.
         // Never start another guest transaction after SDL_QUIT/window close.
         if (!running) break;
-        if (g_frontend_paused) {
+        const bool menu_preview = host_menu_open() && !g_frontend_paused &&
+                                  runtime_menu_state.preview_frames > 0;
+        if (menu_preview) --runtime_menu_state.preview_frames;
+        if (g_frontend_paused || (host_menu_open() && !menu_preview)) {
             // SDL events (including F-slot load/save) and the TCP pump remain
             // active. Re-present the joined current image so resize/expose and
             // state loads work while both guest CPUs/device clocks are frozen.
@@ -6045,8 +7187,31 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     if (audio) pause_audio(audio, true);
     finish_pending_save(true);
     release_relative_mouse();
+    if (!presentation.separate && !presentation.pip && !g_capture.opt.enabled &&
+        !options.runtime_settings_path.empty() &&
+        options.fullscreen == NdsFullscreenMode::Off) {
+        int width = 0, height = 0;
+        SDL_GetWindowSize(presentation.windows[0], &width, &height);
+        const auto flags = SDL_GetWindowFlags(presentation.windows[0]);
+        if (!(flags & SDL_WINDOW_MINIMIZED))
+            save_runtime_setting(options.runtime_settings_path, "window",
+                                 flags & SDL_WINDOW_MAXIMIZED
+                                     ? "max"
+                                     : std::to_string(width) + "x" + std::to_string(height));
+    }
     nds_set_touch(0, 0, false);
     nds_set_key_mask(0x0FFFu);
+    if (picture_job.valid()) picture_job.wait();
+    if (!compute_failed && autosave_allowed() && !nds_title_plugin_describe().empty()) {
+        finish_pending_save(true);
+        nds_savestate_slot_keep_autosave(options.savestate_directory);
+        const NdsSavestateSlotResult saved = nds_savestate_slot_execute(
+            options.savestate_directory,
+            {options.savestate_build_id, options.savestate_rom_sha1},
+            {NdsSavestateSlotAction::Save, NDS_SAVESTATE_SLOT_AUTO, {}});
+        std::fprintf(stderr, "[savestate] %s\n", saved.message.c_str());
+        if (saved.success) annotate_state(NDS_SAVESTATE_SLOT_AUTO);
+    }
     if (!options.exit_state_path.empty()) {
         std::string error;
         const bool saved =
@@ -6108,6 +7273,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     nds_compute_host_stop();
 #endif
     if (controller) SDL_GameControllerClose(controller);
+    host_menu_textures_destroy();
+    g_host_menu.reset();
     if (runtime_ui) {
         g_runtime_menu_ui = nullptr;
         recomp_runtime_ui_destroy(runtime_ui);
@@ -6322,6 +7489,43 @@ bool nds_frontend_debug_mouse_motion(int dx, int dy) {
 #else
     (void)dx;
     (void)dy;
+    return false;
+#endif
+}
+
+bool nds_frontend_debug_pad(const char* name, bool down, int percent) {
+#if defined(NDS_HAVE_SDL3) || defined(NDS_HAVE_SDL2)
+    const int code = nds_pad_code_from_name(name ? name : "");
+    if (!g_input_debug.active || !code) return false;
+    g_debug_pad.used = true;
+    if (code >= 100) {
+        g_debug_pad.axis[(code - 100) / 2] =
+            down ? percent / 100.0f * ((code & 1) ? 1.0f : -1.0f) : 0.0f;
+        return true;
+    }
+    SDL_Event event{};
+    event.type = down ? SDL_CONTROLLERBUTTONDOWN : SDL_CONTROLLERBUTTONUP;
+#if defined(NDS_HAVE_SDL3)
+    event.gbutton.button = static_cast<uint8_t>(code - 1);
+    event.gbutton.down = down;
+#else
+    event.cbutton.button = static_cast<uint8_t>(code - 1);
+    event.cbutton.state = down ? SDL_PRESSED : SDL_RELEASED;
+#endif
+    return sdl_push_event(event);
+#else
+    (void)name; (void)down; (void)percent;
+    return false;
+#endif
+}
+
+bool nds_frontend_debug_pointer(int x, int y, int press) {
+#if defined(NDS_HAVE_SDL3) || defined(NDS_HAVE_SDL2)
+    if (!g_input_debug.active) return false;
+    return push_pointer(g_input_debug.top_window_id, static_cast<float>(x),
+                        static_cast<float>(y), press, false);
+#else
+    (void)x; (void)y; (void)press;
     return false;
 #endif
 }

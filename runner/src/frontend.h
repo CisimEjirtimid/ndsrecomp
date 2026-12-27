@@ -209,9 +209,20 @@ struct NdsFrontendOptions {
     // Zero preserves the standalone runner's historical 2x sizing. Title
     // launchers can request 1..8x with display-DPI-aware desktop fitting.
     uint8_t window_scale = 0;
+    // The window as the player left it (runtime settings `window`, "WxH" or
+    // "max"), when no scale is asked for; empty: the book layouts and a title
+    // plugin's own view start at three quarters of the screen's height.
+    std::string window_size;
+    // Where the screenshot key writes; empty: "screenshots" beside the
+    // runtime settings.
+    std::string screenshot_dir;
     NdsButtonBindings keyboard_bindings = kNdsDefaultKeys;
     NdsButtonBindings gamepad_bindings = kNdsDefaultPad;
     bool custom_gamepad_bindings = false;
+    // Bindings by action name, "key|key|pad|pad" (input_actions.h): the
+    // title's (game.toml [controls]) and the player's (runtime settings).
+    std::vector<std::pair<std::string, std::string>> control_defaults;
+    std::vector<std::pair<std::string, std::string>> control_bindings;
     NdsStartupMode startup_mode = NdsStartupMode::Preserve;
     NdsBootMode boot_mode = NdsBootMode::Lle;
     // Opt-in synthesized firmware image (no firmware dump). Forces direct
@@ -315,6 +326,13 @@ struct NdsFrontendOptions {
     // decoded texture as a PNG, named the way a pack names its files.
     std::string texture_pack_dir;
     bool texture_pack = true;
+    // Output volume, percent (Esc menu Sound > Volume).
+    uint8_t volume = 100;
+    // Write a savestate when the window closes (Esc menu, Load state >
+    // Autosave), where savestates are on and a game is being played, and
+    // every so many minutes of play (0: only when closing).
+    bool autosave = true;
+    unsigned autosave_minutes = 5;
     std::string texture_dump_dir;
     // Extra presented host frames between DS frames. Purely a presentation
     // knob: see NdsFrameInterpolation. Blend is ignored (with a one-time
@@ -364,6 +382,9 @@ struct NdsFrontendOptions {
     // A savestate file to load before the first frame (--load-state), for
     // starting a window at a captured scene. Empty: boot normally.
     std::string startup_state_path;
+    // Start from the autosave when there is one; a player's session: the
+    // cartridge save on disk stays the live one, unlike startup_state_path.
+    bool continue_autosave = false;
     // A savestate file to write when the window closes (--save-state-on-exit).
     // Empty: none.
     std::string exit_state_path;
@@ -388,6 +409,9 @@ bool nds_save_runtime_settings(const NdsFrontendOptions& options,
                                 bool mouse_changed, bool gap_changed = false);
 // The value of one key of that file, empty if there is none.
 std::string nds_runtime_setting(const std::string& path, const std::string& key);
+// Every `<prefix><name>=<value>` line, as {name, value}.
+std::vector<std::pair<std::string, std::string>> nds_runtime_settings_under(
+    const std::string& path, const std::string& prefix);
 // A whole number of lines, brought into the range of 1 to 192.
 bool nds_parse_screen_gap_size(const std::string& value, int* out);
 bool nds_parse_screen_layout(const std::string& value,
@@ -595,6 +619,11 @@ bool nds_frontend_debug_key(const char* key_name, bool down,
                             bool shift = false);
 bool nds_frontend_debug_mouse_button(uint8_t button, bool down);
 bool nds_frontend_debug_mouse_motion(int dx, int dy);
+// Move the mouse to a window pixel; press 1 / 0 also presses / releases the
+// left button there, -1 leaves it.
+// A pad button or axis direction by name (input_actions.h), pad or not.
+bool nds_frontend_debug_pad(const char* name, bool down, int percent);
+bool nds_frontend_debug_pointer(int x, int y, int press);
 bool nds_frontend_debug_touch(uint16_t x, uint16_t y, bool down);
 bool nds_frontend_debug_capture_mouse();
 bool nds_frontend_debug_release_mouse();

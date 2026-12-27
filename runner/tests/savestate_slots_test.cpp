@@ -116,6 +116,134 @@ bool execution(const std::filesystem::path& root) {
                      g_resets == 0,
                      "load failure preserves exact reason and skips reset");
     }
+    g_mode = CoreMode::WrongBuild;
+    NdsSavestateSlotCommand player = command;
+    player.policy.any_build = true;
+    ok &= expect(nds_savestate_slot_execute(root.string(), identity, player).success,
+                 "a player's load takes another build's state");
+    g_mode = CoreMode::Ok;
+
+    // The frontend's own slots, and what a menu shows of a slot.
+    player.action = NdsSavestateSlotAction::Save;
+    player.slot = NDS_SAVESTATE_SLOT_AUTO;
+    ok &= expect(nds_savestate_slot_execute(root.string(), identity, player).message ==
+                     "Autosaved" && std::filesystem::exists(root / "auto.nss"),
+                 "the autosave has a file of its own");
+    ok &= expect(nds_savestate_slot_write_label(root.string(), 1, {"Chapter 1\nLobby", "b1"}),
+                 "label written");
+    const NdsSavestateSlotLabel label = nds_savestate_slot_read_label(root.string(), 1);
+    ok &= expect(label.title == "Chapter 1 Lobby" && label.build_id == "b1",
+                 "label read back on one line");
+    std::ofstream(nds_savestate_slot_picture_path(root.string(), 1)) << "png";
+    ok &= expect(nds_savestate_slot_remove(root.string(), 1) &&
+                 !std::filesystem::exists(root / "slot01.nss") &&
+                 !std::filesystem::exists(root / "slot01.txt") &&
+                 !std::filesystem::exists(root / "slot01.png"),
+                 "removing a state takes its label and picture");
+    return ok;
+}
+
+bool chapters(const std::filesystem::path& root) {
+    const std::string dir = (root / "chapters").string();
+    std::filesystem::create_directories(dir);
+    constexpr unsigned kFirst = NDS_SAVESTATE_SLOT_CHAPTERS + 1;
+    auto put = [&](unsigned slot, const char* what, bool replayed) {
+        std::ofstream(nds_savestate_slot_path(dir, slot, nullptr), std::ios::binary) << what;
+        nds_savestate_slot_write_label(dir, slot, {what, "b", replayed});
+    };
+    auto get = [&](unsigned slot) {
+        std::ifstream in(nds_savestate_slot_path(dir, slot, nullptr), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    std::string error;
+    bool ok = expect(nds_savestate_slot_path(dir, kFirst - 1, &error).empty() &&
+                     nds_savestate_slot_path(dir, kFirst + 32, &error).empty(),
+                     "chapters 1 to 32");
+    NdsChapterReplay replay(dir);
+    ok &= expect(!replay.active() && replay.reached(1), "the player's game keeps its chapters");
+    put(kFirst, "c1", false);
+    put(kFirst + 1, "c2", false);
+    put(kFirst + 3, "c4", false);
+    ok &= expect(replay.reached(2), "and replaces older ones");
+    ok &= expect(replay.keep_autosave(), "no autosave: nothing to keep");
+    put(NDS_SAVESTATE_SLOT_AUTO, "place", false);
+    ok &= expect(!replay.can_return(), "nowhere to return to");
+    ok &= expect(replay.keep_autosave() && get(NDS_SAVESTATE_SLOT_RETURN) == "place",
+                 "the autosave's place kept");
+    ok &= expect(!replay.can_return(), "no replay, no way back");
+    replay.loaded(kFirst);
+    ok &= expect(replay.active() && replay.can_return(), "a chapter opened is a replay");
+    ok &= expect(!replay.reached(1) && !replay.reached(2) && replay.active(),
+                 "a replay replaces nothing");
+    ok &= expect(replay.reached(3) && replay.active(), "it fills gaps");
+    put(NDS_SAVESTATE_SLOT_AUTO, "replayed", true);
+    replay.left();
+    ok &= expect(!replay.active() && replay.can_return(), "the way back from the title screen");
+    ok &= expect(replay.keep_autosave() && get(NDS_SAVESTATE_SLOT_RETURN) == "place",
+                 "a replay's autosave never takes the place");
+    replay.loaded(NDS_SAVESTATE_SLOT_AUTO);
+    ok &= expect(replay.active(), "a replay goes on from its autosave");
+    ok &= expect(replay.reached(5) && !replay.active(), "past the last chapter it is the game");
+    replay.loaded(kFirst);
+    replay.loaded(NDS_SAVESTATE_SLOT_RETURN);
+    ok &= expect(!replay.active(), "back in the player's own game");
+    return ok;
+}
+
+bool autosave(const std::filesystem::path& root) {
+    const std::string dir = (root / "autosave").string();
+    const auto put = [&](const char* name, const char* text) {
+        std::filesystem::create_directories(dir);
+        std::ofstream(std::filesystem::path(dir) / name) << text;
+    };
+    const auto get = [&](const char* name) {
+        std::ifstream in(std::filesystem::path(dir) / name);
+        std::string text;
+        std::getline(in, text);
+        return text;
+    };
+    nds_savestate_slot_keep_autosave(dir);
+    bool ok = expect(!std::filesystem::exists(dir), "nothing to keep, nothing made");
+    put("auto.nss", "one");
+    put("auto.png", "p1");
+    nds_savestate_slot_keep_autosave(dir);
+    ok &= expect(get("auto-previous.nss") == "one" && get("auto-previous.png") == "p1" &&
+                 get("auto.nss").empty(), "the first autosave is kept at once");
+    put("auto.nss", "two");
+    nds_savestate_slot_keep_autosave(dir);
+    ok &= expect(get("auto-previous.nss") == "one" && get("auto.nss") == "two",
+                 "a young autosave does not replace the earlier one");
+    std::filesystem::last_write_time(std::filesystem::path(dir) / "auto.nss",
+        std::filesystem::file_time_type::clock::now() - std::chrono::minutes(5));
+    nds_savestate_slot_keep_autosave(dir);
+    ok &= expect(get("auto-previous.nss") == "two" && get("auto-previous.png").empty(),
+                 "an old one does, and the replaced one's picture goes with it");
+
+    constexpr uint64_t kMinute = 60 * 60;
+    NdsAutosaveClock clock;
+    clock.input();
+    ok &= expect(!clock.due(100 * kMinute, "", 5), "never on the title screen");
+    ok &= expect(!clock.due(100 * kMinute, "Bar", 5), "play starts the clock");
+    ok &= expect(!clock.due(105 * kMinute, "Bar", 5), "not without input");
+    clock.input();
+    ok &= expect(!clock.due(105 * kMinute - 1, "Bar", 5) &&
+                 clock.due(105 * kMinute, "Bar", 5), "due after the minutes chosen");
+    ok &= expect(!clock.due(105 * kMinute, "Bar", 0), "never during play when 0");
+    clock.postpone(105 * kMinute);
+    ok &= expect(!clock.due(105 * kMinute + 1, "Bar", 5) &&
+                 clock.due(105 * kMinute + NdsAutosaveClock::kRetry, "Bar", 5),
+                 "a refused save is tried again");
+    clock.restart(200 * kMinute, "Bar");
+    clock.input();
+    ok &= expect(!clock.due(201 * kMinute, "Hall", 5), "a new place too soon waits");
+    ok &= expect(clock.due(202 * kMinute, "Hall", 5), "then is saved");
+    clock.restart(300 * kMinute, "Bar");
+    clock.input();
+    ok &= expect(!clock.due(303 * kMinute, "Hall", 5) &&
+                 clock.due(303 * kMinute + NdsAutosaveClock::kSettled, "Hall", 5),
+                 "a new place is saved once settled in");
+    ok &= expect(!clock.due(303 * kMinute + NdsAutosaveClock::kSettled, "Bar", 5),
+                 "back where the save was made is nothing new");
     return ok;
 }
 
@@ -181,7 +309,9 @@ bool nds_savestate_poll_save_core(NdsSavestateAsyncSaveResult* result) {
 
 bool nds_savestate_load_core(const std::string&,
                              const NdsSavestateIdentity&,
-                             std::string* error) {
+                             std::string* error,
+                             const NdsSavestateLoadPolicy& policy) {
+    if (g_mode == CoreMode::WrongBuild && policy.any_build) return true;
     switch (g_mode) {
         case CoreMode::Ok: return true;
         case CoreMode::RefuseNetwork:
@@ -219,7 +349,7 @@ int main() {
         std::filesystem::temp_directory_path() / "ndsrecomp-slots-test";
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
-    const bool ok = shortcuts() && paths_and_metadata(root) && execution(root) && asynchronous_results(root);
+    const bool ok = shortcuts() && paths_and_metadata(root) && execution(root) && asynchronous_results(root) && autosave(root) && chapters(root);
     std::filesystem::remove_all(root, ec);
     return ok ? 0 : 1;
 }

@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
+
+struct NdsTitleAchievement;
 
 // Runner side of the title plugin ABI (plugin_api/nds_title_plugin.h).
 //
@@ -33,8 +36,25 @@ void nds_title_plugin_latch_pointer(float x, float y, bool over);
 void nds_title_plugin_latch_wheel(float notches);
 void nds_title_plugin_latch_key(int scancode, bool down);
 void nds_title_plugin_release_keys();
+// The plugin's actions (NdsTitleAction): which are held, bit per action, and
+// what the hints name for each (`pad`: a pad button).
+struct NdsTitleAction;
+int nds_title_plugin_action_count();
+const NdsTitleAction* nds_title_plugin_action(int index);
+void nds_title_plugin_latch_actions(uint32_t held);
+void nds_title_plugin_set_action_labels(std::vector<std::string> labels, bool pad);
+void nds_title_plugin_set_control_label(const std::string& id, std::string label, bool pad);
+// NDS_POINTER_*, as the plugin last asked.
+int nds_title_plugin_pad_pointer();
 // The plugin asks the runner to run as fast as it can (host->fast_forward).
 bool nds_title_plugin_fast_forward();
+
+// The plugin's moments (host->keep_moment, go_back), for the frontend to
+// serve between frames: the id asked for since the last call, or 0.
+uint32_t nds_title_plugin_take_keep_moment();
+uint32_t nds_title_plugin_take_go_back();
+// The machine was put at another moment (NdsTitleInput.restored).
+void nds_title_plugin_note_restored(uint32_t moment);
 
 // VBlank start, before the VBlank IRQ: run the plugin and apply its input.
 void nds_title_plugin_vblank();
@@ -50,6 +70,35 @@ bool nds_title_plugin_presented();
 // touch, 1 = touch at *x, *y.
 int nds_title_plugin_pointer(float canvas_x, float canvas_y, uint16_t* x,
                              uint16_t* y);
+
+// The plugin's settings (NdsTitleOption). `value` is an index into the
+// option's values; `saved`: brought back from an earlier session.
+struct NdsTitleOption;
+int nds_title_plugin_option_count();
+const NdsTitleOption* nds_title_plugin_option(int index);
+int nds_title_plugin_get_option(int index);
+void nds_title_plugin_set_option(int index, int value, bool saved);
+// Whether the plugin says what is being played, and its words for it (empty
+// at the title screen).
+bool nds_title_plugin_describes();
+std::string nds_title_plugin_describe();
+
+// The plugin's achievements as they stand (none: no page for them), and the
+// oldest notice it asked for that was not taken yet.
+std::vector<NdsTitleAchievement> nds_title_plugin_achievements();
+struct NdsTitleNotice {
+    std::string title, detail;
+};
+bool nds_title_plugin_take_notice(NdsTitleNotice* out);
+
+// Whether the plugin says where chapters start, and what it asked for since
+// the last call: false for nothing, an empty title for the picture alone.
+bool nds_title_plugin_has_chapters();
+struct NdsTitleChapter {
+    unsigned number = 0;
+    std::string title;
+};
+bool nds_title_plugin_take_chapter(NdsTitleChapter* out);
 
 // "<name>: <plugin status>", or empty when no plugin is active.
 std::string nds_title_plugin_status();

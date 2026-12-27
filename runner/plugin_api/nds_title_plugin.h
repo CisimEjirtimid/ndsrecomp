@@ -160,7 +160,46 @@ typedef struct NdsTitleHost {
      * hidden ones included: up to `max` into `out`; returns how many there
      * are (may exceed max). Call from `frame`. May be NULL (older runners). */
     uint32_t (*frame_polygons)(NdsTitlePolygon* out, uint32_t max);
+    /* What to press for the plugin's action `index`, as text for a hint
+     * ("E", or "A" once the player picks up a pad), and whether that is on
+     * the pad. Returns 0 when nothing is bound. May be NULL. */
+    int (*action_label)(int index, char* out, size_t cap, int* pad);
+    /* The same for one of the runner's own controls: "lid", "blow", or a DS
+     * button by its name in lower case ("a"). With a pad in use and nothing
+     * bound on it, the key's name. May be NULL. */
+    int (*control_label)(const char* id, char* out, size_t cap, int* pad);
+    /* Keep this moment of the game in memory, to go back to it later: the
+     * machine is copied once this frame is over. Returns the moment's id;
+     * only the latest few dozen are held. For steps of the player's (a line
+     * of dialogue), not every frame: a copy takes a few milliseconds. May be
+     * NULL. */
+    uint32_t (*keep_moment)(void);
+    /* Return the game to that moment once this frame is over, as loading a
+     * savestate would (the save file is left as it is); the moments after it
+     * are forgotten. NdsTitleInput.restored says when it has happened; it
+     * never does for a moment no longer held. May be NULL. */
+    void (*go_back)(uint32_t moment);
+    /* A short notice over the game: a title and a line under it (may be
+     * NULL), for a few seconds; several are shown one after the other. May be
+     * NULL. */
+    void (*notify)(const char* title, const char* detail);
+    /* The game is at the start of chapter `number` (1..32): keep it in the
+     * player's savestates once this frame is over, for the menu's Chapters
+     * page, as `title`. Called again with `title` NULL: take the page's
+     * picture of it now (the first frame often shows nothing yet). A chapter
+     * replayed from that page replaces nothing. May be NULL. */
+    void (*keep_chapter)(int number, const char* title);
 } NdsTitleHost;
+/* NdsTitleHost has keep_chapter, NdsTitlePlugin has chapters. */
+#define NDS_HOST_HAS_CHAPTERS 1
+/* NdsTitleHost has notify, NdsTitlePlugin has achievement. */
+#define NDS_HOST_HAS_ACHIEVEMENTS 1
+/* NdsTitleHost has keep_moment and go_back, NdsTitleInput has restored. */
+#define NDS_HOST_HAS_MOMENTS 1
+/* NdsTitleHost has control_label. */
+#define NDS_HOST_HAS_CONTROL_LABEL 1
+/* NdsTitleHost has action_label. */
+#define NDS_HOST_HAS_ACTION_LABEL 1
 /* NdsTitleHost has frame_polygons. */
 #define NDS_HOST_HAS_POLYGONS 1
 /* NdsTitleHost has frame_textures, read_texture and read_texture_palette. */
@@ -205,7 +244,27 @@ typedef struct NdsTitleInput {
      * buttons reach `keys` too, so a plugin's own features take others.
      * Empty while the runner's menu has the keyboard. */
     const uint8_t* keyboard;
+    /* The plugin's own actions (NdsTitlePlugin.actions), bit i for the i-th:
+     * held now, or pressed since the last frame, by whichever key or pad
+     * button the player gave them. */
+    uint32_t actions;
+    /* Written by the plugin: whether this moment is played with the stylus,
+     * so that a pad moves a pointer over the window (NDS_POINTER_*); reset
+     * to none before every frame. */
+    uint8_t pad_pointer;
+    /* Nonzero in the first frame after the game was put at another moment:
+     * the id given to go_back, or NDS_RESTORED_STATE for a savestate (every
+     * moment kept is forgotten then). */
+    uint32_t restored;
 } NdsTitleInput;
+#define NDS_RESTORED_STATE 0xFFFFFFFFu
+/* NdsTitleInput has actions and pad_pointer. */
+#define NDS_INPUT_HAS_ACTIONS 1
+enum {
+    NDS_POINTER_NONE = 0,
+    NDS_POINTER_RIGHT_STICK = 1, /* the left one still is the D-pad */
+    NDS_POINTER_BOTH_STICKS = 2
+};
 /* NdsTitleInput has mouse_x / mouse_y / mouse_over, wheel and keyboard. */
 #define NDS_INPUT_HAS_POINTER 1
 #define NDS_TITLE_KEYBOARD_SIZE 512
@@ -298,6 +357,39 @@ typedef struct NdsTitleDraw {
  * count). */
 #define NDS_DRAW_IMAGE_SLOTS 32
 
+/* A choice of the plugin's in the runner's settings menu. The runner keeps
+ * what the player picked with its own settings, as `plugin.<key>=<value>`. */
+typedef struct NdsTitleOption {
+    const char* key;         /* stable, lowercase */
+    const char* section;     /* the menu page it is on, e.g. "Game" */
+    const char* label;
+    const char* description; /* one line */
+    const char* const* values;  /* stable names, `count` of them */
+    const char* const* choices; /* as the menu shows them */
+    int count;
+} NdsTitleOption;
+
+/* Something the player can do that the plugin offers next to the DS buttons;
+ * the runner's Controls page rebinds it. */
+typedef struct NdsTitleAction {
+    const char* key;     /* stable, lowercase */
+    const char* section; /* heading it is listed under; a key has one use there */
+    const char* label;
+    /* "key|key|pad|pad": SDL key names, then SDL pad button names (a, b,
+     * leftshoulder, righttrigger...); empty for none. */
+    const char* binding;
+} NdsTitleAction;
+
+/* One line of the menu's Achievements page. The plugin keeps them itself (and
+ * says so when one is earned, NdsTitleHost.notify). */
+typedef struct NdsTitleAchievement {
+    char title[64];
+    char detail[128];
+    int earned;
+    int64_t earned_at; /* seconds since 1970, 0 unknown */
+    int have, need;    /* progress, shown when need > 1 */
+} NdsTitleAchievement;
+
 typedef struct NdsTitlePlugin {
     uint32_t abi; /* NDS_TITLE_PLUGIN_ABI */
     const char* name;
@@ -326,7 +418,31 @@ typedef struct NdsTitlePlugin {
     /* Width of the host 3D raster the plugin needs (256..448, a multiple of
      * 64 for the accelerated renderer), fixed at startup; 0 = native. */
     uint16_t wide_3d_width;
+    /* Settings of the plugin's own, `option_count` of them, and which value
+     * (an index) each has. set_option applies one at once; `saved` is
+     * nonzero while the runner brings back an earlier session's choice right
+     * after `start`, which the plugin may leave alone (e.g. an environment
+     * variable was given for this run). All may be NULL / 0. */
+    const NdsTitleOption* options;
+    int option_count;
+    int (*get_option)(int index);
+    void (*set_option)(int index, int value, int saved);
+    /* The moment in the player's words ("Chapter 2 - Hotel bar"), for a
+     * savestate's label. Returns 0 when no game is being played (the title
+     * screen, a demo): nothing worth keeping then. May be NULL. */
+    int (*describe)(const NdsTitleHost* host, char* out, size_t cap);
+    /* The plugin's actions, at most 32 (NdsTitleInput.actions). */
+    const NdsTitleAction* actions;
+    int action_count;
+    /* The achievement at `index` (from 0) into *out, zeroed before; 0 past the
+     * last. Asked for as the menu opens. May be NULL: no such page. */
+    int (*achievement)(int index, NdsTitleAchievement* out);
+    /* Nonzero: the plugin says where chapters start (NdsTitleHost.
+     * keep_chapter), and the menu has a page for them. */
+    int chapters;
 } NdsTitlePlugin;
+/* NdsTitlePlugin has options, get_option, set_option and describe. */
+#define NDS_PLUGIN_HAS_OPTIONS 1
 
 /* Exported by the plugin library. */
 const NdsTitlePlugin* nds_title_plugin(void);

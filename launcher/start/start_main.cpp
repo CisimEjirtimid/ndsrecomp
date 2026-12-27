@@ -1,0 +1,791 @@
+// A title's start window: continue where the player left off, play from the
+// title, choose the game files and look after the save. It runs the runner
+// and waits for it, so that a run that ends badly says why.
+// Usage: nds_start [config.toml]  (NDS_START_CONFIG otherwise)
+
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "start_files.h"
+#include "start_menu.h"
+#include "ui_canvas.h"
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
+
+#ifndef NDS_START_CONFIG
+#define NDS_START_CONFIG ""
+#endif
+
+namespace {
+
+using namespace start;
+
+void message_box(const char* title, const std::string& text) {
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, text.c_str(), nullptr);
+}
+
+// One start window per player folder: two games on one save would overwrite
+// each other's.
+class Lock {
+public:
+    bool take(const fs::path& file) {
+        std::error_code ec;
+        fs::create_directories(file.parent_path(), ec);
+#if defined(_WIN32)
+        handle_ = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        return handle_ != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION;
+#else
+        fd_ = open(file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+        return fd_ < 0 || flock(fd_, LOCK_EX | LOCK_NB) == 0;
+#endif
+    }
+
+private:
+#if defined(_WIN32)
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
+
+// The runner, its log in a file and no console of its own.
+class Process {
+public:
+    bool start(const Config& config, const Launch& launch) {
+#if defined(_WIN32)
+        auto wide = [](const std::string& s) { return from_utf8(s).wstring(); };
+        std::wstring command = wide(quote_argument(to_utf8(config.runner)));
+        for (const std::string& a : launch.args) command += L" " + wide(quote_argument(a));
+        std::wstring path;
+        for (const fs::path& p : config.path) path += p.wstring() + L";";
+        if (!path.empty()) {
+            const DWORD n = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+            std::wstring old(n ? n : 1, L'\0');
+            old.resize(GetEnvironmentVariableW(L"PATH", old.data(), n));
+            if (old.rfind(path, 0) != 0) SetEnvironmentVariableW(L"PATH", (path + old).c_str());
+        }
+        for (const auto& [k, v] : launch.env)
+            SetEnvironmentVariableW(wide(k).c_str(), wide(v).c_str());
+        SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+        HANDLE log = CreateFileW(launch.log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE null = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0,
+                                  nullptr);
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = null;
+        si.hStdOutput = null;
+        si.hStdError = log == INVALID_HANDLE_VALUE ? null : log;
+        PROCESS_INFORMATION pi{};
+        const BOOL ok = CreateProcessW(config.runner.c_str(), command.data(), nullptr, nullptr,
+                                       TRUE, CREATE_NO_WINDOW, nullptr, config.work.c_str(), &si,
+                                       &pi);
+        if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+        CloseHandle(null);
+        if (!ok) return false;
+        AllowSetForegroundWindow(pi.dwProcessId);
+        CloseHandle(pi.hThread);
+        process_ = pi.hProcess;
+        return true;
+#else
+        for (const auto& [k, v] : launch.env) setenv(k.c_str(), v.c_str(), 1);
+        std::vector<std::string> args = launch.args;
+        args.insert(args.begin(), to_utf8(config.runner));
+        std::vector<char*> argv;
+        for (std::string& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_addopen(&actions, 2, launch.log.c_str(),
+                                         O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        std::error_code ec;
+        const fs::path here = fs::current_path(ec);
+        fs::current_path(config.work, ec);
+        const int failed = posix_spawn(&pid_, argv[0], &actions, nullptr, argv.data(), environ);
+        fs::current_path(here, ec);
+        posix_spawn_file_actions_destroy(&actions);
+        return failed == 0;
+#endif
+    }
+    // True once it has ended.
+    bool ended(int* code) {
+#if defined(_WIN32)
+        if (WaitForSingleObject(process_, 0) != WAIT_OBJECT_0) return false;
+        DWORD value = 0;
+        GetExitCodeProcess(process_, &value);
+        CloseHandle(process_);
+        process_ = nullptr;
+        *code = static_cast<int>(value);
+#else
+        int status = 0;
+        if (waitpid(pid_, &status, WNOHANG) == 0) return false;
+        *code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+#endif
+        return true;
+    }
+
+private:
+#if defined(_WIN32)
+    HANDLE process_ = nullptr;
+#else
+    pid_t pid_ = 0;
+#endif
+};
+
+enum Action {
+    kContinue = 1, kPlay, kFiles, kSave, kQuit,
+    kImport, kExport, kFolder, kLog, kHome,
+    kProfiles, kNew, kCopy, kRename, kDelete,  // the profiles page
+    kNamed, kDeleteNow,                        // and those it opens
+    kChoose = 100,   // + File
+    kRestore = 200,  // + backup
+    kProfile = 300,  // + its number
+};
+
+class App {
+public:
+    int run(const fs::path& config_path);
+
+private:
+    enum class View { Home, Files, Save, Profiles, Name, Delete, Message };
+
+    void check_files();
+    void show_home(bool keep = false);
+    void show_files(bool keep = false);
+    void show_save(bool keep = false);
+    void show_profiles(bool keep = false);
+    // `typed`: what was typed and could not be.
+    void show_name(int purpose, const std::string& typed = {});
+    void show_delete();
+    void name_done();
+    void use_profile(int id);
+    void show_message(std::string title, std::string text, bool bad, View back, bool log = false);
+    void act(int action);
+    void go_back();
+    void take_paths(const std::vector<std::string>& paths);
+    bool take_file(File file, const fs::path& path);
+    void play(bool resume);
+    void choose(int purpose);
+    void handle(const SDL_Event& event);
+    void draw();
+    bool ready() const {
+        return std::all_of(states_.begin(), states_.end(),
+                           [](const FileState& s) { return s.ok; });
+    }
+
+    Config config_;
+    Choices choices_;
+    std::array<FileState, kFileCount> states_;
+    std::vector<Backup> backups_;
+    std::string save_note_, profile_note_;
+    int naming_ = 0;  // what the name being typed is for
+    bool save_ok_ = true;
+    View view_ = View::Home, message_back_ = View::Home;
+    Menu menu_;
+    Lock lock_;
+    fs::path last_log_;
+    SDL_Window* window_ = nullptr;
+    SDL_Renderer* renderer_ = nullptr;
+    SDL_Texture* texture_ = nullptr;
+    int texture_w_ = 0, texture_h_ = 0;
+    uint32_t picked_event_ = 0;
+    std::vector<std::string> dropped_;
+    bool stick_ = false, quit_ = false;
+};
+
+void App::check_files() {
+    for (int i = 0; i < kFileCount; ++i) {
+        const std::string stamp = i == kRom ? file_stamp(choices_.paths[i]) : std::string();
+        if (i == kRom && !stamp.empty() && stamp == choices_.checked) {
+            states_[i] = {true, {}};
+            continue;
+        }
+        states_[i] = check_file(config_, static_cast<File>(i), choices_.paths[i]);
+        if (i == kRom) {
+            choices_.checked = states_[i].ok ? stamp : std::string();
+            write_choices(config_, choices_);
+        }
+    }
+}
+
+void App::show_home(bool keep) {
+    view_ = View::Home;
+    // The newest autosave, or the one before when that is gone.
+    std::error_code auto_ec;
+    const std::string name = fs::exists(config_.states_path() / "auto.nss", auto_ec)
+                                 ? "auto" : "auto-previous";
+    const fs::path state = config_.states_path() / (name + ".nss");
+    const std::string when = file_when(state);
+    std::string title;
+    if (FILE* f = when.empty() ? nullptr
+                               : std::fopen((config_.states_path() / (name + ".txt")).string().c_str(), "rb")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            std::string s(line);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            if (s.rfind("title=", 0) == 0) title = s.substr(6);
+        }
+        std::fclose(f);
+    }
+    int w = 0, h = 0;
+    std::vector<uint32_t> picture;
+    if (!when.empty())
+        picture = ui::read_picture((config_.states_path() / (name + ".png")).string(), &w, &h);
+    menu_.set_picture(std::move(picture), w, h, title);
+
+    Page p;
+    p.title = config_.title;
+    const bool ok = ready();
+    if (!ok) {
+        p.text = "Some game files are missing or not right.";
+        p.text_tone = Item::Bad;
+    }
+    if (!when.empty())
+        p.items.push_back({kContinue, "Continue", (title.empty() ? "" : title + "  \xC2\xB7  ") + when,
+                           Item::Plain, ok});
+    p.items.push_back({kPlay, "Play from the title", "Then CONTINUE loads the game's own save",
+                       Item::Plain, ok});
+    p.items.push_back({kProfiles, "Profile", profile_name(config_, config_.profile), Item::Plain,
+                       true});
+    p.items.push_back({kSave, "Save file", "Import, back up or restore", Item::Plain, true});
+    p.items.push_back({kFiles, "Game files", ok ? "All in place" : "Needs your attention",
+                       ok ? Item::Good : Item::Bad, true});
+    p.items.push_back({kQuit, "Quit", "", Item::Plain, true});
+    p.note = "In the game, Esc opens the settings, the controls and the savestates.";
+    menu_.set_page(std::move(p), keep);
+}
+
+void App::show_files(bool keep) {
+    view_ = View::Files;
+    Page p;
+    p.title = "Game files";
+    p.text = "Choose each file, or drop them (or the folder they are in) on this window.";
+    for (int i = 0; i < kFileCount; ++i) {
+        const FileState& s = states_[i];
+        p.items.push_back({kChoose + i, file_label(static_cast<File>(i)),
+                           s.ok ? "OK  \xC2\xB7  " + to_utf8(choices_.paths[i].filename()) : s.note,
+                           s.ok ? Item::Good : Item::Bad, true});
+    }
+    p.items.push_back({kHome, "Done", "", Item::Plain, true});
+    p.note = "The BIOS and firmware files are dumped from your own Nintendo DS. They are "
+             "only read, and stay where they are.";
+    menu_.set_page(std::move(p), keep);
+}
+
+void App::show_profiles(bool keep) {
+    view_ = View::Profiles;
+    Page p;
+    p.title = "Profiles";
+    p.text = !profile_note_.empty()          ? profile_note_ + "."
+             : !config_.profiles_text.empty() ? config_.profiles_text
+                                              : "Each profile has its own save, backups and "
+                                                "savestates. The settings are shared.";
+    if (!profile_note_.empty()) p.text_tone = Item::Bad;
+    for (const Profile& f : list_profiles(config_)) {
+        const bool used = f.id == config_.profile;
+        std::string note = f.when.empty() ? "No save yet" : "Last saved " + f.when;
+        if (used) note += "  \xC2\xB7  in use";
+        p.items.push_back({kProfile + f.id, f.name, note,
+                           used ? Item::Good : Item::Plain, true});
+    }
+    const std::string name = profile_name(config_, config_.profile);
+    p.items.push_back({kNew, "New profile", "Starts from nothing", Item::Plain, true});
+    p.items.push_back({kCopy, "Copy this profile", "Goes on from where " + name + " is",
+                       Item::Plain, true});
+    p.items.push_back({kRename, "Rename this profile", name, Item::Plain, true});
+    if (config_.profile > 1)
+        p.items.push_back({kDelete, "Delete this profile", name, Item::Plain, true});
+    p.items.push_back({kHome, "Done", "", Item::Plain, true});
+    menu_.set_page(std::move(p), keep);
+}
+
+void App::show_name(int purpose, const std::string& typed) {
+    view_ = View::Name;
+    naming_ = purpose;
+    Page p;
+    p.title = purpose == kNew ? "New profile" : purpose == kCopy ? "Copy this profile" : "Rename";
+    p.text = !profile_note_.empty() ? profile_note_ + "." : "Type its name.";
+    if (!profile_note_.empty()) p.text_tone = Item::Bad;
+    p.entry = true;
+    // A suggestion, so that a gamepad alone gets by.
+    p.replace = purpose != kRename && typed.empty();
+    p.value = !typed.empty() ? typed
+              : purpose == kRename ? profile_name(config_, config_.profile)
+                                   : new_profile_name(config_);
+    p.items.push_back({kNamed, purpose == kRename ? "Rename" : "Create", "", Item::Plain, true});
+    p.items.push_back({kHome, "Cancel", "", Item::Plain, true});
+    menu_.set_page(std::move(p));
+    SDL_StartTextInput(window_);
+}
+
+void App::name_done() {
+    const std::string name = menu_.value();
+    std::string error;
+    const int id = naming_ == kRename
+                       ? (name_profile(config_, config_.profile, name, &error) ? config_.profile : 0)
+                       : make_profile(config_, name, naming_ == kCopy, &error);
+    if (!id) {
+        profile_note_ = error;
+        return show_name(naming_, name);
+    }
+    SDL_StopTextInput(window_);
+    profile_note_.clear();
+    use_profile(id);
+    if (naming_ == kRename) show_profiles();
+    else show_home();
+}
+
+void App::show_delete() {
+    view_ = View::Delete;
+    const std::string name = profile_name(config_, config_.profile);
+    Page p;
+    p.title = "Delete " + name + "?";
+    p.text = "Its save, backups and savestates go. They are moved to the folder "
+             "profiles/deleted, in case they are missed later.";
+    p.items.push_back({kHome, "Keep it", "", Item::Plain, true});
+    p.items.push_back({kDeleteNow, "Delete it", "", Item::Plain, true});
+    p.note = to_utf8(config_.data / "profiles" / "deleted");
+    menu_.set_page(std::move(p));
+}
+
+void App::use_profile(int id) {
+    config_.profile = choices_.profile = id;
+    write_choices(config_, choices_);
+}
+
+void App::show_save(bool keep) {
+    view_ = View::Save;
+    backups_ = list_backups(config_);
+    Page p;
+    p.title = "Save file";
+    if (list_profiles(config_).size() > 1)
+        p.title += " of " + profile_name(config_, config_.profile);
+    const std::string when = file_when(config_.save_path());
+    p.text = !save_note_.empty() ? save_note_
+             : when.empty()      ? "There is no save yet; the game makes one."
+                                 : "In use: " + config_.save_name + ", last saved " + when + ".";
+    p.text_tone = save_note_.empty() ? Item::Plain : save_ok_ ? Item::Good : Item::Bad;
+    p.items.push_back({kImport, "Import a save", "A .sav or .dsv from a flash card or an emulator",
+                       Item::Plain, true});
+    p.items.push_back({kExport, "Export a copy", "The game's own save, for other devices",
+                       Item::Plain, !when.empty()});
+    p.items.push_back({kFolder, "Open the folder", to_utf8(config_.profile_dir()), Item::Plain, true});
+    for (size_t i = 0; i < backups_.size(); ++i)
+        p.items.push_back({kRestore + static_cast<int>(i), "Restore the backup of " + backups_[i].when,
+                           to_utf8(backups_[i].path.filename()), Item::Plain, true});
+    p.note = "The save is backed up every time you play and before it is replaced.";
+    menu_.set_page(std::move(p), keep);
+}
+
+void App::show_message(std::string title, std::string text, bool bad, View back, bool log) {
+    view_ = View::Message;
+    message_back_ = back;
+    Page p;
+    p.title = std::move(title);
+    p.text = std::move(text);
+    p.text_tone = bad ? Item::Bad : Item::Plain;
+    p.items.push_back({kHome, "OK", "", Item::Plain, true});
+    if (log) p.items.push_back({kLog, "Show the log", "", Item::Plain, true});
+    menu_.set_page(std::move(p));
+}
+
+void App::go_back() {
+    save_note_.clear();
+    profile_note_.clear();
+    if (view_ == View::Name) SDL_StopTextInput(window_);
+    if (view_ == View::Home) quit_ = true;
+    else if (view_ == View::Message && message_back_ == View::Files) show_files();
+    else if (view_ == View::Message && message_back_ == View::Save) show_save();
+    else if (view_ == View::Name || view_ == View::Delete) show_profiles();
+    else show_home();
+}
+
+// The callback may come on another thread: the choice travels as an event.
+struct Picked {
+    uint32_t event;
+    int purpose;
+};
+void SDLCALL picked(void* user, const char* const* files, int) {
+    std::unique_ptr<Picked> p(static_cast<Picked*>(user));
+    if (!files || !files[0]) return;
+    SDL_Event e{};
+    e.type = p->event;
+    e.user.code = p->purpose;
+    e.user.data1 = SDL_strdup(files[0]);
+    SDL_PushEvent(&e);
+}
+
+void App::choose(int purpose) {
+    static const SDL_DialogFileFilter kGame[] = {{"Nintendo DS games", "nds;srl"}, {"All files", "*"}};
+    static const SDL_DialogFileFilter kDump[] = {{"Dumps", "bin;rom"}, {"All files", "*"}};
+    static const SDL_DialogFileFilter kSaves[] = {{"Saves", "sav;dsv"}, {"All files", "*"}};
+    auto* p = new Picked{picked_event_, purpose};
+    if (purpose == kExport) {
+        const std::string name = to_utf8(config_.save_path().stem()) + "-export.sav";
+        SDL_ShowSaveFileDialog(picked, p, window_, kSaves, 2, name.c_str());
+        return;
+    }
+    const auto* filters = purpose == kImport ? kSaves : purpose - kChoose == static_cast<int>(kRom) ? kGame : kDump;
+    std::string where;
+    if (purpose >= kChoose && purpose - kChoose < static_cast<int>(kFileCount)) {
+        std::error_code ec;
+        const fs::path dir = choices_.paths[purpose - kChoose].parent_path();
+        if (fs::is_directory(dir, ec)) where = to_utf8(dir) + (dir.has_filename() ? "\\" : "");
+#if !defined(_WIN32)
+        std::replace(where.begin(), where.end(), '\\', '/');
+#endif
+    }
+    SDL_ShowOpenFileDialog(picked, p, window_, filters, 2, where.empty() ? nullptr : where.c_str(),
+                           false);
+}
+
+// A wrong file does not replace a right one.
+bool App::take_file(File file, const fs::path& path) {
+    const FileState s = check_file(config_, file, path);
+    if (!s.ok && states_[file].ok) return false;
+    choices_.paths[file] = path;
+    if (file == kRom) choices_.checked = s.ok ? file_stamp(path) : std::string();
+    states_[file] = s;
+    write_choices(config_, choices_);
+    return s.ok;
+}
+
+void App::take_paths(const std::vector<std::string>& paths) {
+    std::vector<fs::path> files;
+    for (const std::string& s : paths) {
+        const fs::path p = from_utf8(s);
+        std::error_code ec;
+        if (!fs::is_directory(p, ec)) {
+            files.push_back(p);
+            continue;
+        }
+        for (fs::directory_iterator it(p, ec), end; !ec && it != end; it.increment(ec))
+            if (identify_file(it->path()) != kFileCount) files.push_back(it->path());
+    }
+    int found = 0;
+    std::string wrong;
+    for (const fs::path& f : files) {
+        std::string ext = to_utf8(f.extension());
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (ext == ".sav" || ext == ".dsv") {
+            if (files.size() > 1) continue;
+            const SaveResult r = import_save(config_, f);
+            save_note_ = r.message;
+            save_ok_ = r.ok;
+            show_save();
+            return;
+        }
+        const File file = identify_file(f);
+        if (file == kFileCount) {
+            wrong = to_utf8(f.filename()) + " is none of the files the game needs.";
+        } else if (take_file(file, f)) {
+            ++found;
+        } else {
+            const FileState s = check_file(config_, file, f);
+            wrong = to_utf8(f.filename()) + ": " + s.note + ".";
+        }
+    }
+    if (found == 0 && wrong.empty()) wrong = "None of the files the game needs is in there.";
+    if (found == 0) show_message("Not that one", wrong, true, View::Files);
+    else show_files();
+}
+
+void App::act(int action) {
+    if (action == Menu::kBack) return go_back();
+    if (action >= kProfile) {
+        use_profile(action - kProfile);
+        profile_note_.clear();
+        return show_home();
+    }
+    if (action >= kRestore) {
+        const size_t i = static_cast<size_t>(action - kRestore);
+        if (i >= backups_.size()) return;
+        const std::string when = backups_[i].when;
+        const SaveResult r = import_save(config_, backups_[i].path);
+        save_ok_ = r.ok;
+        save_note_ = r.ok ? "The backup of " + when + " is back in place." : r.message;
+        return show_save();
+    }
+    if (action >= kChoose || action == kImport || action == kExport) return choose(action);
+    switch (action) {
+    case kContinue: return play(true);
+    case kPlay: return play(false);
+    case kFiles: return show_files();
+    case kSave: return show_save();
+    case kProfiles: return show_profiles();
+    case kNew: case kCopy: case kRename:
+        profile_note_.clear();
+        return show_name(action);
+    case kNamed: return name_done();
+    case kDelete: return show_delete();
+    case kDeleteNow: {
+        std::string error;
+        if (remove_profile(config_, config_.profile, &error)) use_profile(1);
+        profile_note_ = error;
+        return show_profiles();
+    }
+    case kQuit: quit_ = true; return;
+    case kHome: return go_back();
+    case kFolder: case kLog: {
+        std::string url = to_utf8(action == kFolder ? config_.profile_dir() : last_log_);
+        std::replace(url.begin(), url.end(), '\\', '/');
+        SDL_OpenURL(("file:///" + url.substr(url[0] == '/')).c_str());
+        return;
+    }
+    default: return;
+    }
+}
+
+void App::play(bool resume) {
+    check_files();
+    if (!ready()) return show_files();
+    std::error_code ec;
+    if (!fs::exists(config_.runner, ec))
+        return show_message("The game is not built",
+                            "Missing: " + to_utf8(config_.runner), true, View::Home);
+    std::string error;
+    if (!back_up_save(config_, &error)) return show_message("Not started", error, true, View::Home);
+    fs::create_directories(config_.work, ec);
+    for (const fs::path& d : config_.make_dirs) fs::create_directories(d, ec);
+    const Launch launch = build_launch(config_, choices_, resume);
+    last_log_ = launch.log;
+    Process process;
+    if (!process.start(config_, launch))
+        return show_message("Not started", "Windows could not start " + to_utf8(config_.runner),
+                            true, View::Home);
+    SDL_HideWindow(window_);
+    int code = 0;
+    while (!process.ended(&code)) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {}  // the pad belongs to the game now
+        SDL_Delay(100);
+    }
+    if (code == 0) {
+        quit_ = true;
+        return;
+    }
+    const std::string reason = failure_reason(launch.log);
+    show_message("The game stopped",
+                 reason.empty() ? "It ended unexpectedly (code " + std::to_string(code) +
+                                      "). The log has the details."
+                                : reason,
+                 true, View::Home, true);
+    SDL_ShowWindow(window_);
+    SDL_RaiseWindow(window_);
+}
+
+void App::handle(const SDL_Event& e) {
+    if (e.type == picked_event_) {
+        char* file = static_cast<char*>(e.user.data1);
+        const fs::path path = from_utf8(file);
+        SDL_free(file);
+        if (e.user.code == kImport) {
+            const SaveResult r = import_save(config_, path);
+            save_note_ = r.message;
+            save_ok_ = r.ok;
+            show_save();
+        } else if (e.user.code == kExport) {
+            std::error_code ec;
+            fs::copy_file(config_.save_path(), path, fs::copy_options::overwrite_existing, ec);
+            save_ok_ = !ec;
+            save_note_ = ec ? "The copy could not be written." : "Copied to " + to_utf8(path) + ".";
+            show_save(true);
+        } else {
+            const File file = static_cast<File>(e.user.code - kChoose);
+            if (!take_file(file, path) && states_[file].ok)
+                show_message("Not that one", check_file(config_, file, path).note + ".", true,
+                             View::Files);
+            else
+                show_files(true);
+        }
+        return;
+    }
+    switch (e.type) {
+    case SDL_EVENT_QUIT: quit_ = true; break;
+    case SDL_EVENT_DROP_FILE:
+        if (e.drop.data) dropped_.push_back(e.drop.data);
+        break;
+    case SDL_EVENT_DROP_COMPLETE:
+        if (!dropped_.empty()) take_paths(dropped_);
+        dropped_.clear();
+        break;
+    case SDL_EVENT_KEY_DOWN:
+        menu_.set_pad(false);
+        if (view_ == View::Name) {  // letters are typed
+            switch (e.key.key) {
+            case SDLK_UP: menu_.input(Input::Up); break;
+            case SDLK_DOWN: case SDLK_TAB: menu_.input(Input::Down); break;
+            case SDLK_RETURN: case SDLK_KP_ENTER:
+                if (!e.key.repeat) menu_.input(Input::Accept);
+                break;
+            case SDLK_ESCAPE: menu_.input(Input::Back); break;
+            case SDLK_BACKSPACE: menu_.erase(); break;
+            case SDLK_V:
+                if (e.key.mod & SDL_KMOD_CTRL)
+                    if (char* text = SDL_GetClipboardText()) {
+                        menu_.type(text);
+                        SDL_free(text);
+                    }
+                break;
+            default: break;
+            }
+            break;
+        }
+        switch (e.key.key) {
+        case SDLK_UP: case SDLK_W: menu_.input(Input::Up); break;
+        case SDLK_DOWN: case SDLK_S: case SDLK_TAB: menu_.input(Input::Down); break;
+        case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE:
+            if (!e.key.repeat) menu_.input(Input::Accept);
+            break;
+        case SDLK_ESCAPE: case SDLK_BACKSPACE:
+            if (!e.key.repeat) menu_.input(Input::Back);
+            break;
+        default: break;
+        }
+        break;
+    case SDL_EVENT_TEXT_INPUT:
+        if (view_ == View::Name) menu_.type(e.text.text);
+        break;
+    case SDL_EVENT_GAMEPAD_ADDED: SDL_OpenGamepad(e.gdevice.which); break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        menu_.set_pad(true);
+        switch (e.gbutton.button) {
+        case SDL_GAMEPAD_BUTTON_DPAD_UP: menu_.input(Input::Up); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: menu_.input(Input::Down); break;
+        case SDL_GAMEPAD_BUTTON_SOUTH: case SDL_GAMEPAD_BUTTON_START:
+            menu_.input(Input::Accept);
+            break;
+        // B leaves a page, not the window.
+        case SDL_GAMEPAD_BUTTON_EAST:
+            if (view_ != View::Home) menu_.input(Input::Back);
+            break;
+        default: break;
+        }
+        break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        if (e.gaxis.axis != SDL_GAMEPAD_AXIS_LEFTY) break;
+        if (std::abs(e.gaxis.value) < 12000) {
+            stick_ = false;
+        } else if (!stick_ && std::abs(e.gaxis.value) > 18000) {
+            stick_ = true;
+            menu_.set_pad(true);
+            menu_.input(e.gaxis.value < 0 ? Input::Up : Input::Down);
+        }
+        break;
+    case SDL_EVENT_MOUSE_MOTION:
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+        const float d = SDL_GetWindowPixelDensity(window_);
+        const bool press = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+        menu_.set_pad(false);
+        menu_.pointer_move((press ? e.button.x : e.motion.x) * d,
+                           (press ? e.button.y : e.motion.y) * d);
+        if (press && e.button.button == SDL_BUTTON_LEFT) menu_.pointer_down();
+        break;
+    }
+    case SDL_EVENT_MOUSE_WHEEL: menu_.wheel(e.wheel.y); break;
+    default: break;
+    }
+}
+
+void App::draw() {
+    int w = 0, h = 0;
+    SDL_GetRenderOutputSize(renderer_, &w, &h);
+    if (w < 1 || h < 1) return;
+    if (!texture_ || w != texture_w_ || h != texture_h_) {
+        SDL_DestroyTexture(texture_);
+        texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ARGB8888,
+                                     SDL_TEXTUREACCESS_STREAMING, w, h);
+        texture_w_ = w;
+        texture_h_ = h;
+    }
+    SDL_UpdateTexture(texture_, nullptr, menu_.render(w, h).data(), w * 4);
+    SDL_RenderTexture(renderer_, texture_, nullptr, nullptr);
+    SDL_RenderPresent(renderer_);
+}
+
+int App::run(const fs::path& config_path) {
+    std::string error;
+    if (!read_config(config_path, &config_, &error)) {
+        message_box("Not started", error);
+        return 1;
+    }
+    if (!lock_.take(config_.data / "start.lock")) {
+        message_box(config_.title.c_str(), config_.title + " is already running.");
+        return 0;
+    }
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+        message_box("Not started", SDL_GetError());
+        return 1;
+    }
+    picked_event_ = SDL_RegisterEvents(1);
+    const char* base = SDL_GetBasePath();
+    const std::string fonts = std::string(base ? base : "") + "fonts/";
+    if (!menu_.init(fonts + "LatoLatin-Regular.ttf", fonts + "LatoLatin-Bold.ttf")) {
+        message_box("Not started", "Missing: " + fonts + "LatoLatin-Regular.ttf");
+        return 1;
+    }
+    float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+    if (scale <= 0) scale = 1;
+    if (!SDL_CreateWindowAndRenderer(config_.title.c_str(), static_cast<int>(1100 * scale),
+                                     static_cast<int>(700 * scale),
+                                     SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY,
+                                     &window_, &renderer_)) {
+        message_box("Not started", SDL_GetError());
+        return 1;
+    }
+    SDL_SetWindowMinimumSize(window_, 640, 420);
+    choices_ = read_choices(config_);
+    config_.profile = choices_.profile;
+    check_files();
+    show_home();
+    if (!ready()) show_files();
+    bool redraw = true;
+    while (!quit_) {
+        SDL_Event e;
+        if (SDL_WaitEventTimeout(&e, 250)) {
+            do {
+                if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST)
+                    redraw = true;
+                handle(e);
+                if (const int action = menu_.take_action()) act(action);
+            } while (!quit_ && SDL_PollEvent(&e));
+        }
+        if (!quit_ && (redraw || menu_.dirty())) draw();
+        redraw = false;
+    }
+    SDL_Quit();
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string config = argc > 1 ? argv[1] : NDS_START_CONFIG;
+    if (config.empty()) {
+        message_box("Not started", "Usage: nds_start config.toml");
+        return 1;
+    }
+    App app;
+    return app.run(start::from_utf8(config));
+}

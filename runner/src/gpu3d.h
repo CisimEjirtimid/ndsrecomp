@@ -73,6 +73,8 @@ bool nds_gpu3d_set_internal_scale(uint8_t scale);
 // Rebuilds the active accelerated renderer at its current scale, so texture
 // settings (filter, texture pack) take effect; the soft renderer ignores it.
 bool nds_gpu3d_rebuild_renderer();
+// The same at another scale (1..12), while the game runs or waits.
+bool nds_gpu3d_change_internal_scale(uint8_t scale);
 // Whether the accelerated (compute) renderer is the active one.
 bool nds_gpu3d_is_accelerated();
 uint8_t nds_gpu3d_internal_scale();

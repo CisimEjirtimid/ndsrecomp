@@ -873,6 +873,16 @@ bool nds_gpu3d_rebuild_renderer() {
 #endif
 }
 
+bool nds_gpu3d_change_internal_scale(uint8_t scale) {
+    if (scale < 1u || scale > kMaxInternalScale) return false;
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    if (dynamic_cast<melonDS::ComputeRenderer*>(
+            &g_nds.GPU.GPU3D.GetCurrentRenderer()))
+        return rebuild_compute_renderer(scale);
+#endif
+    return nds_gpu3d_set_internal_scale(scale);
+}
+
 uint8_t nds_gpu3d_internal_scale() {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     auto* renderer = dynamic_cast<NdsAcceleratedRenderer*>(

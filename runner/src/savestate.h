@@ -400,6 +400,31 @@ bool nds_savestate_save_core_async(const std::string& path,
 bool nds_savestate_poll_save_core(NdsSavestateAsyncSaveResult* result);
 void nds_savestate_wait_for_pending_save();
 
+// How a load treats what outlives the moment it restores. The default is the
+// exact historical machine: its flash is the state's, and never written to
+// the player's files. A player's load keeps the save memory the console has
+// now (as a cartridge would: going back to a moment does not undo the games
+// saved since) and goes on writing it, and takes states of other builds,
+// which the section checks still validate.
+struct NdsSavestateLoadPolicy {
+    bool keep_live_saves = false;
+    bool any_build = false;
+};
 bool nds_savestate_load_core(const std::string& path,
                              const NdsSavestateIdentity& expected_identity,
-                             std::string* error);
+                             std::string* error,
+                             const NdsSavestateLoadPolicy& policy = {});
+
+// Moments of the running game kept in memory, to step back to (a title
+// plugin's keep_moment / go_back): the latest NDS_SAVESTATE_MOMENTS, under
+// ids of the caller's. One caller, between rounds, as for a save. Going back
+// keeps the console's save memory, as a player's load does, and forgets the
+// moments after that one.
+inline constexpr size_t NDS_SAVESTATE_MOMENTS = 40;
+bool nds_savestate_keep_moment(uint32_t id, const NdsSavestateIdentity& identity,
+                               std::string* error);
+bool nds_savestate_return_to_moment(uint32_t id, const NdsSavestateIdentity& identity,
+                                    std::string* error);
+void nds_savestate_forget_moments();
+// What they take, each shared page once.
+size_t nds_savestate_moment_bytes();

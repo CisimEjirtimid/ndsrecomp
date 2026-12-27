@@ -1,0 +1,613 @@
+#include "start_files.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <iterator>
+
+#include "sha1.h"
+#include "toml.hpp"
+
+namespace start {
+namespace {
+
+constexpr size_t kBackupsKept = 30;
+
+std::vector<uint8_t> read_all(const fs::path& path, size_t limit = SIZE_MAX) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return {};
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(path, ec);
+    if (ec) return {};
+    std::vector<uint8_t> data(static_cast<size_t>(std::min<uintmax_t>(size, limit)));
+    f.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    data.resize(static_cast<size_t>(std::max<std::streamsize>(f.gcount(), 0)));
+    return data;
+}
+
+// Written beside it first, so a full disk or a crash leaves the old file.
+bool write_all(const fs::path& path, const void* data, size_t size) {
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    fs::path temp = path;
+    temp += ".new";
+    {
+        std::ofstream f(temp, std::ios::binary | std::ios::trunc);
+        if (!f.write(static_cast<const char*>(data), static_cast<std::streamsize>(size)) ||
+            !f.flush())
+            return false;
+    }
+    fs::rename(temp, path, ec);
+    if (ec) fs::remove(temp, ec);
+    return !ec || fs::exists(path);
+}
+
+std::string replace_all(std::string text, const std::string& from, const std::string& to) {
+    for (size_t at = 0; (at = text.find(from, at)) != std::string::npos; at += to.size())
+        text.replace(at, from.size(), to);
+    return text;
+}
+
+std::string expand(const Config& c, std::string text) {
+    text = replace_all(text, "{root}", to_utf8(c.root));
+    text = replace_all(text, "{data}", to_utf8(c.data));
+    text = replace_all(text, "{profile}", to_utf8(c.profile_dir()));
+    return replace_all(text, "{time}", now_stamp());
+}
+
+fs::path resolve(const fs::path& base, const std::string& text) {
+    if (text.empty()) return {};
+    return (base / from_utf8(text)).lexically_normal().make_preferred();
+}
+
+std::string region_name(char letter) {
+    switch (letter) {
+    case 'E': return "American";
+    case 'P': case 'X': case 'Y': return "European";
+    case 'J': return "Japanese";
+    case 'K': return "Korean";
+    case 'D': return "German";
+    case 'F': return "French";
+    case 'I': return "Italian";
+    case 'S': return "Spanish";
+    default: return {};
+    }
+}
+
+std::tm local_time(std::time_t t) {
+    std::tm out{};
+#if defined(_WIN32)
+    localtime_s(&out, &t);
+#else
+    localtime_r(&t, &out);
+#endif
+    return out;
+}
+
+std::string format_time(std::time_t t, const char* format) {
+    const std::tm tm = local_time(t);
+    char text[64];
+    return std::string(text, std::strftime(text, sizeof(text), format, &tm));
+}
+
+bool same_bytes(const uint8_t* p, size_t n) {
+    return std::all_of(p, p + n, [&](uint8_t v) { return v == p[0]; });
+}
+
+FileState check_rom(const Config& c, const fs::path& path, uintmax_t size) {
+    const std::vector<uint8_t> head = read_all(path, 0x200);
+    if (head.size() >= 4 && (!std::memcmp(head.data(), "PK\3\4", 4) ||
+                             !std::memcmp(head.data(), "7z\xBC\xAF", 4) ||
+                             !std::memcmp(head.data(), "Rar!", 4)))
+        return {false, "This is an archive: unpack it and choose the .nds file inside"};
+    if (head.size() < 0x200 || size < 0x8000)
+        return {false, "This is not a Nintendo DS game"};
+    std::string name, code;
+    for (int i = 0; i < 12 && head[i] >= 0x20 && head[i] < 0x7F; ++i)
+        name += static_cast<char>(head[i]);
+    for (int i = 12; i < 16; ++i)
+        code += head[i] >= 0x20 && head[i] < 0x7F ? static_cast<char>(head[i]) : '?';
+    if (code.find('?') != std::string::npos) return {false, "This is not a Nintendo DS game"};
+    if (!c.game_code.empty() && code != c.game_code) {
+        if (code.compare(0, 3, c.game_code, 0, 3) != 0)
+            return {false, "This is another game (" + name + ")"};
+        const std::string is = region_name(code[3]), wants = region_name(c.game_code[3]);
+        return {false, "This is the " + (is.empty() ? "wrong" : is) + " version; the " +
+                           (wants.empty() ? c.game_code : wants) + " one is needed"};
+    }
+    const std::vector<uint8_t> rom = read_all(path);
+    if (rom.size() != size) return {false, "The file can't be read"};
+    if (gba::sha1(rom.data(), rom.size()).hex() == c.sha1) return {true, {}};
+    if ((size & (size - 1)) != 0)
+        return {false, "The right game, but trimmed: an untrimmed copy is needed"};
+    return {false, "The right game, but changed or damaged: dump the cartridge again"};
+}
+
+}  // namespace
+
+std::string to_utf8(const fs::path& path) {
+    const auto s = path.u8string();
+    return std::string(reinterpret_cast<const char*>(s.data()), s.size());
+}
+
+fs::path from_utf8(const std::string& text) {
+    return fs::path(std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
+}
+
+bool read_config(const fs::path& file, Config* out, std::string* error) {
+    *out = Config{};
+    std::ifstream stream(file, std::ios::binary);
+    if (!stream) {
+        *error = "Missing: " + to_utf8(file);
+        return false;
+    }
+    toml::table t;
+    try {
+        t = toml::parse(stream, to_utf8(file));
+    } catch (const toml::parse_error& e) {
+        *error = to_utf8(file.filename()) + ": " + std::string(e.description());
+        return false;
+    }
+    std::error_code ec;
+    Config& c = *out;
+    c.root = fs::absolute(file, ec).parent_path().lexically_normal();
+    auto text = [](const toml::node_view<toml::node>& n, const char* otherwise = "") {
+        return n.value_or(std::string(otherwise));
+    };
+    auto list = [](const toml::node_view<toml::node>& n) {
+        std::vector<std::string> v;
+        if (const toml::array* a = n.as_array())
+            for (const auto& e : *a)
+                if (auto s = e.value<std::string>()) v.push_back(*s);
+        return v;
+    };
+    c.title = text(t["title"]);
+    c.sha1 = text(t["game"]["sha1"]);
+    c.game_code = text(t["game"]["code"]);
+    c.runner = resolve(c.root, text(t["paths"]["runner"]));
+    c.data = resolve(c.root, text(t["paths"]["data"], "data"));
+    c.work = resolve(c.root, text(t["paths"]["work"], "logs"));
+    for (const std::string& s : list(t["paths"]["path"])) c.path.push_back(resolve(c.root, s));
+    for (const std::string& s : list(t["paths"]["make_dirs"]))
+        c.make_dirs.push_back(resolve(c.root, s));
+    c.save_name = text(t["save"]["name"], "game.sav");
+    c.save_size = static_cast<uint32_t>(t["save"]["size"].value_or(int64_t{0}));
+    c.save_magic = text(t["save"]["magic"]);
+    c.states_dir = text(t["paths"]["states"], "states");
+    c.profiles_text = text(t["profiles"]["text"]);
+    const char* keys[kFileCount] = {"game", "bios9", "bios7", "firmware"};
+    for (int i = 0; i < kFileCount; ++i)
+        c.defaults[i] = resolve(c.root, text(t["defaults"][keys[i]]));
+    if (const toml::array* options = t["option"].as_array())
+        for (const auto& node : *options) {
+            const toml::table* o = node.as_table();
+            if (!o) continue;
+            Option option;
+            option.if_exists = (*o)["if_exists"].value_or(std::string());
+            if (const toml::array* a = (*o)["args"].as_array())
+                for (const auto& e : *a)
+                    if (auto s = e.value<std::string>()) option.args.push_back(*s);
+            if (const toml::table* env = (*o)["env"].as_table())
+                for (const auto& [k, v] : *env)
+                    if (auto s = v.value<std::string>())
+                        option.env.emplace_back(std::string(k.str()), *s);
+            c.options.push_back(std::move(option));
+        }
+    if (c.title.empty() || c.sha1.size() != 40 || c.runner.empty()) {
+        *error = to_utf8(file.filename()) + ": title, game.sha1 and paths.runner are needed";
+        return false;
+    }
+    return true;
+}
+
+const char* file_label(File file) {
+    switch (file) {
+    case kRom: return "Game";
+    case kBios9: return "ARM9 BIOS";
+    case kBios7: return "ARM7 BIOS";
+    case kFirmware: return "Firmware";
+    default: return "";
+    }
+}
+
+FileState check_file(const Config& config, File file, const fs::path& path) {
+    if (path.empty()) return {false, "Not chosen yet"};
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return {false, "Not found: " + to_utf8(path)};
+    const uintmax_t size = fs::file_size(path, ec);
+    if (ec) return {false, "The file can't be read"};
+    if (file == kRom) return check_rom(config, path, size);
+    const File is = identify_file(path);
+    if (is != file && is != kFileCount)
+        return {false, std::string("This is the ") + file_label(is) + (is == kRom ? "" : " file")};
+    if (file == kFirmware) {
+        if (size == 512u * 1024)
+            return {false, "This is an iQue DS's firmware; one from a DS or DS Lite is needed"};
+        if (size != 128u * 1024 && size != 256u * 1024)
+            return {false, "A firmware dump has 256 KB; this has " + std::to_string(size / 1024)};
+        const std::vector<uint8_t> head = read_all(path, 0x20);
+        if (head.size() < 0x20 || std::memcmp(&head[8], "MAC", 3) != 0)
+            return {false, "This is not a firmware dump of a DS or DS Lite"};
+        return {true, {}};
+    }
+    const size_t want = file == kBios9 ? 4096 : 16384;
+    if (size != want)
+        return {false, "The file must have " + std::to_string(want / 1024) + " KB; this has " +
+                           std::to_string((size + 1023) / 1024)};
+    const std::vector<uint8_t> data = read_all(path);
+    const char* sha1 = file == kBios9 ? "bfaac75f101c135e32e2aaf541de6b1be4c8c62d"
+                                      : "24f67bdea115a2c847c8813a262502ee1607b7df";
+    if (gba::sha1(data.data(), data.size()).hex() != sha1)
+        return {false, "The contents are not a DS's BIOS (a bad dump, or a free replacement)"};
+    return {true, {}};
+}
+
+File identify_file(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return kFileCount;
+    const uintmax_t size = fs::file_size(path, ec);
+    if (ec) return kFileCount;
+    if (size == 4096) return kBios9;
+    if (size == 16384) return kBios7;
+    std::string ext = to_utf8(path.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (ext == ".nds" || ext == ".srl") return kRom;
+    if (size == 128u * 1024 || size == 256u * 1024 || size == 512u * 1024) {
+        const std::vector<uint8_t> head = read_all(path, 0x20);
+        return head.size() == 0x20 && !std::memcmp(&head[8], "MAC", 3) ? kFirmware : kFileCount;
+    }
+    return kFileCount;
+}
+
+std::string file_stamp(const fs::path& path) {
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(path, ec);
+    if (ec) return {};
+    const auto time = fs::last_write_time(path, ec);
+    if (ec) return {};
+    return std::to_string(size) + ":" + std::to_string(time.time_since_epoch().count());
+}
+
+Choices read_choices(const Config& config) {
+    Choices c;
+    for (int i = 0; i < kFileCount; ++i) c.paths[i] = config.defaults[i];
+    std::ifstream f(config.data / "start.txt", std::ios::binary);
+    const char* keys[kFileCount] = {"game=", "bios9=", "bios7=", "firmware="};
+    std::string line;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        for (int i = 0; i < kFileCount; ++i)
+            if (line.rfind(keys[i], 0) == 0 && line.size() > std::strlen(keys[i]))
+                c.paths[i] = from_utf8(line.substr(std::strlen(keys[i])));
+        if (line.rfind("checked=", 0) == 0) c.checked = line.substr(8);
+        if (line.rfind("profile=", 0) == 0) c.profile = std::atoi(line.c_str() + 8);
+    }
+    std::error_code ec;
+    if (c.profile < 1 || !fs::is_directory(config.profile_dir(c.profile), ec)) c.profile = 1;
+    return c;
+}
+
+bool write_choices(const Config& config, const Choices& choices) {
+    const std::string text = "game=" + to_utf8(choices.paths[kRom]) +
+                             "\nbios9=" + to_utf8(choices.paths[kBios9]) +
+                             "\nbios7=" + to_utf8(choices.paths[kBios7]) +
+                             "\nfirmware=" + to_utf8(choices.paths[kFirmware]) +
+                             "\nchecked=" + choices.checked +
+                             "\nprofile=" + std::to_string(choices.profile) + "\n";
+    return write_all(config.data / "start.txt", text.data(), text.size());
+}
+
+std::vector<uint8_t> convert_save(const Config& config, std::vector<uint8_t> data,
+                                  std::string* error) {
+    static const char kDesmume[] = "|-DESMUME SAVE-|";
+    constexpr size_t kDesmumeTrailer = 122;
+    if (data.size() >= kDesmumeTrailer &&
+        !std::memcmp(&data[data.size() - 16], kDesmume, 16))
+        data.resize(data.size() - kDesmumeTrailer);
+    if (data.empty()) {
+        *error = "The file is empty or can't be read";
+        return {};
+    }
+    const size_t size = config.save_size;
+    if (size && data.size() < size) {
+        *error = "This is too small for a save of this game";
+        return {};
+    }
+    if (size && data.size() > size) {
+        // Padding, or the same save again.
+        const uint8_t* rest = &data[size];
+        const size_t n = data.size() - size;
+        const bool repeated = n % size == 0 && !std::memcmp(rest, data.data(), size);
+        if (!same_bytes(rest, n) && !repeated) {
+            *error = "This is not a save of this game";
+            return {};
+        }
+        data.resize(size);
+    }
+    const std::string& magic = config.save_magic;
+    if (data.size() < magic.size() || std::memcmp(data.data(), magic.data(), magic.size())) {
+        *error = same_bytes(data.data(), data.size()) ? "This save is empty"
+                                                      : "This is not a save of this game";
+        return {};
+    }
+    return data;
+}
+
+std::vector<Backup> list_backups(const Config& config) {
+    std::vector<Backup> out;
+    std::error_code ec;
+    for (fs::directory_iterator it(config.backup_dir(), ec), end; !ec && it != end;
+         it.increment(ec))
+        if (it->path().extension() == ".sav") out.push_back({it->path(), {}});
+    // Named by date, so by name is by age.
+    std::sort(out.begin(), out.end(), [](const Backup& a, const Backup& b) {
+        return a.path.stem() > b.path.stem();
+    });
+    for (Backup& b : out) b.when = file_when(b.path);
+    return out;
+}
+
+bool back_up_save(const Config& config, std::string* error) {
+    std::error_code ec;
+    if (!fs::exists(config.save_path(), ec)) return true;
+    const std::vector<uint8_t> save = read_all(config.save_path());
+    // A blank save (a first start) is nothing to keep.
+    if (save.empty() || same_bytes(save.data(), save.size())) return true;
+    std::vector<Backup> backups = list_backups(config);
+    if (!backups.empty() && read_all(backups[0].path) == save) return true;
+    const std::string stem = to_utf8(config.save_path().stem()) + "-" + now_stamp();
+    fs::path to = config.backup_dir() / from_utf8(stem + ".sav");
+    for (int n = 2; fs::exists(to, ec); ++n)
+        to = config.backup_dir() / from_utf8(stem + (n < 10 ? "-0" : "-") + std::to_string(n) + ".sav");
+    if (!write_all(to, save.data(), save.size())) {
+        *error = "The save could not be backed up to " + to_utf8(config.backup_dir());
+        return false;
+    }
+    // The save's own time, not the copy's.
+    const auto time = fs::last_write_time(config.save_path(), ec);
+    if (!ec) fs::last_write_time(to, time, ec);
+    for (size_t i = kBackupsKept - 1; i < backups.size(); ++i) fs::remove(backups[i].path, ec);
+    return true;
+}
+
+SaveResult import_save(const Config& config, const fs::path& from) {
+    std::string error;
+    const std::vector<uint8_t> data =
+        convert_save(config, read_all(from, 64u << 20), &error);
+    if (data.empty()) return {false, error};
+    if (!back_up_save(config, &error)) return {false, error + ". Nothing was changed."};
+    if (!write_all(config.save_path(), data.data(), data.size()))
+        return {false, "The save could not be written. Nothing was changed."};
+    return {true, "The save is in place. Choose \"Play from the title\" and then CONTINUE in "
+                  "the game. The save it replaced is in the list of backups."};
+}
+
+namespace {
+
+fs::path name_file(const Config& c, int id) {
+    return c.data / "profiles" / std::to_string(id) / "name.txt";
+}
+
+std::string trimmed(const std::string& s) {
+    const size_t from = s.find_first_not_of(" \t\r\n");
+    return from == std::string::npos
+               ? std::string() : s.substr(from, s.find_last_not_of(" \t\r\n") - from + 1);
+}
+
+// The name as it is kept; empty with `error` when it can't be. `id`: whose
+// name it is to be (0: a new one's).
+std::string checked_name(const Config& c, int id, const std::string& name, std::string* error) {
+    const std::string kept = trimmed(name);
+    if (kept.empty()) *error = "A profile needs a name";
+    for (const Profile& p : list_profiles(c))
+        if (p.id != id && p.name == kept) {
+            *error = "There is a profile with this name already";
+            return {};
+        }
+    return kept;
+}
+
+// A file or a folder with all in it, each with its own time: the times say
+// which savestate is the newest. What is not there is not missed.
+bool copy_kept(const fs::path& from, const fs::path& to) {
+    std::error_code ec;
+    if (!fs::exists(from, ec)) return !ec;
+    if (fs::is_directory(from, ec)) {
+        fs::create_directories(to, ec);
+        if (ec) return false;
+        fs::directory_iterator it(from, ec), end;
+        for (; !ec && it != end; it.increment(ec))
+            if (!copy_kept(it->path(), to / it->path().filename())) return false;
+        return !ec;
+    }
+    fs::create_directories(to.parent_path(), ec);
+    if (!fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec)) return false;
+    const auto time = fs::last_write_time(from, ec);
+    if (!ec) fs::last_write_time(to, time, ec);
+    return true;
+}
+
+// What belongs to a profile, inside its folder: the save, the savestates and
+// each path the title's options write as {profile}/...
+std::vector<std::string> profile_files(const Config& c) {
+    static const std::string kMark = "{profile}/";
+    std::vector<std::string> out = {c.save_name, c.states_dir};
+    auto add = [&](const std::string& s) {
+        if (s.rfind(kMark, 0) == 0) out.push_back(s.substr(kMark.size()));
+    };
+    for (const Option& o : c.options) {
+        for (const std::string& a : o.args) add(a);
+        for (const auto& [k, v] : o.env) add(v);
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string profile_name(const Config& config, int id) {
+    const std::vector<uint8_t> text = read_all(name_file(config, id), 1024);
+    const std::string name = trimmed(std::string(text.begin(), text.end()));
+    return name.empty() ? "Profile " + std::to_string(id) : name;
+}
+
+std::vector<Profile> list_profiles(const Config& config) {
+    std::vector<int> ids;
+    std::error_code ec;
+    for (fs::directory_iterator it(config.data / "profiles", ec), end; !ec && it != end;
+         it.increment(ec)) {
+        const std::string name = to_utf8(it->path().filename());
+        const int id = name.size() < 7 ? std::atoi(name.c_str()) : 0;
+        std::error_code not_dir;
+        if (id > 1 && name == std::to_string(id) && it->is_directory(not_dir)) ids.push_back(id);
+    }
+    ids.push_back(1);
+    std::sort(ids.begin(), ids.end());
+    std::vector<Profile> out;
+    for (const int id : ids)
+        out.push_back({id, profile_name(config, id),
+                       file_when(config.profile_dir(id) / from_utf8(config.save_name))});
+    return out;
+}
+
+std::string new_profile_name(const Config& config) {
+    const std::vector<Profile> all = list_profiles(config);
+    for (int n = static_cast<int>(all.size()) + 1;; ++n) {
+        const std::string name = "Profile " + std::to_string(n);
+        if (std::none_of(all.begin(), all.end(),
+                         [&](const Profile& p) { return p.name == name; }))
+            return name;
+    }
+}
+
+bool name_profile(const Config& config, int id, const std::string& name, std::string* error) {
+    const std::string kept = checked_name(config, id, name, error);
+    if (kept.empty()) return false;
+    if (write_all(name_file(config, id), kept.data(), kept.size())) return true;
+    *error = "The name could not be written";
+    return false;
+}
+
+int make_profile(const Config& config, const std::string& name, bool copy, std::string* error) {
+    const std::string kept = checked_name(config, 0, name, error);
+    if (kept.empty()) return 0;
+    std::error_code ec;
+    // Made beside the others and moved in when complete.
+    const fs::path making = config.data / "profiles" / "new";
+    fs::remove_all(making, ec);
+    bool ok = write_all(making / "name.txt", kept.data(), kept.size());
+    if (copy)
+        for (const std::string& f : profile_files(config))
+            ok = ok && copy_kept(config.profile_dir() / from_utf8(f), making / from_utf8(f));
+    int id = 2;
+    while (fs::exists(config.profile_dir(id), ec)) ++id;
+    if (ok) {
+        fs::rename(making, config.profile_dir(id), ec);
+        ok = !ec;
+    }
+    if (ok) return id;
+    fs::remove_all(making, ec);
+    *error = "The profile could not be written to " + to_utf8(config.data / "profiles");
+    return 0;
+}
+
+bool remove_profile(const Config& config, int id, std::string* error) {
+    std::error_code ec;
+    if (id <= 1) {
+        *error = "The first profile stays";
+        return false;
+    }
+    const fs::path deleted = config.data / "profiles" / "deleted";
+    fs::create_directories(deleted, ec);
+    const std::string stem = std::to_string(id) + "-" + now_stamp();
+    fs::path to = deleted / stem;
+    for (int n = 2; fs::exists(to, ec); ++n) to = deleted / (stem + "-" + std::to_string(n));
+    fs::rename(config.profile_dir(id), to, ec);
+    if (!ec) return true;
+    *error = "The profile could not be moved: is one of its files open in another program?";
+    return false;
+}
+
+std::string file_when(const fs::path& path) {
+    std::error_code ec;
+    const auto time = fs::last_write_time(path, ec);
+    if (ec) return {};
+    const auto ago = fs::file_time_type::clock::now() - time;
+    const auto when = std::chrono::system_clock::now() -
+                      std::chrono::duration_cast<std::chrono::system_clock::duration>(ago);
+    return format_time(std::chrono::system_clock::to_time_t(when), "%b %d %H:%M");
+}
+
+std::string now_stamp() { return format_time(std::time(nullptr), "%Y%m%d-%H%M%S"); }
+
+Launch build_launch(const Config& c, const Choices& choices, bool resume) {
+    Launch l;
+    l.log = c.work / from_utf8("play-" + now_stamp() + ".log");
+    l.args = {to_utf8(c.data),
+              "--interactive",
+              "--rom", to_utf8(choices.paths[kRom]),
+              "--bios9-path", to_utf8(choices.paths[kBios9]),
+              "--bios7-path", to_utf8(choices.paths[kBios7]),
+              "--firmware-path", to_utf8(choices.paths[kFirmware]),
+              "--save-path", to_utf8(c.save_path()),
+              "--savestate-dir", to_utf8(c.profile_dir() / from_utf8(c.states_dir))};
+    if (resume) l.args.push_back("--continue");
+    std::error_code ec;
+    for (const Option& o : c.options) {
+        std::string path;
+        if (!o.if_exists.empty()) {
+            const fs::path p = resolve(c.root, expand(c, o.if_exists));
+            if (!fs::exists(p, ec)) continue;
+            path = to_utf8(p);
+        }
+        for (const std::string& a : o.args)
+            l.args.push_back(expand(c, replace_all(a, "{path}", path)));
+        for (const auto& [k, v] : o.env)
+            l.env.emplace_back(k, expand(c, replace_all(v, "{path}", path)));
+    }
+    return l;
+}
+
+std::string quote_argument(const std::string& a) {
+    if (!a.empty() && a.find_first_of(" \t\"") == std::string::npos) return a;
+    std::string out = "\"";
+    size_t slashes = 0;
+    for (const char ch : a) {
+        if (ch == '\\') {
+            ++slashes;
+            continue;
+        }
+        // Backslashes count double before a quote, singly elsewhere.
+        out.append(ch == '"' ? slashes * 2 + 1 : slashes, '\\');
+        slashes = 0;
+        out += ch;
+    }
+    return out.append(slashes * 2, '\\') + "\"";
+}
+
+std::string failure_reason(const fs::path& log) {
+    const std::vector<uint8_t> data = read_all(log);
+    std::string text(data.begin(), data.end()), found;
+    for (size_t at = 0; at < text.size();) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        std::string line = text.substr(at, end - at);
+        at = end + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        static const std::string kRefused = "refusing to start: ";
+        if (const size_t p = line.find(kRefused); p != std::string::npos)
+            found = line.substr(p + kRefused.size());
+        else if (line.rfind("[load]", 0) == 0 &&
+                 (line.find("missing") != std::string::npos ||
+                  line.find("mismatch") != std::string::npos))
+            found = line.substr(7);
+    }
+    if (!found.empty()) found[0] = static_cast<char>(std::toupper(found[0]));
+    return found;
+}
+
+}  // namespace start
