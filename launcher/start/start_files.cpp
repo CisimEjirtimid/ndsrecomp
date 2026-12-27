@@ -127,6 +127,26 @@ FileState check_rom(const Config& c, const fs::path& path, uintmax_t size) {
     return {false, "The right game, but changed or damaged: dump the cartridge again"};
 }
 
+bool parse(const fs::path& file, toml::table* out, std::string* error) {
+    std::ifstream stream(file, std::ios::binary);
+    if (!stream) {
+        *error = "Missing: " + to_utf8(file);
+        return false;
+    }
+    try {
+        *out = toml::parse(stream, to_utf8(file));
+    } catch (const toml::parse_error& e) {
+        *error = to_utf8(file.filename()) + ": " + std::string(e.description());
+        return false;
+    }
+    return true;
+}
+
+fs::path folder_of(const fs::path& file) {
+    std::error_code ec;
+    return fs::absolute(file, ec).parent_path().lexically_normal();
+}
+
 }  // namespace
 
 std::string to_utf8(const fs::path& path) {
@@ -140,21 +160,10 @@ fs::path from_utf8(const std::string& text) {
 
 bool read_config(const fs::path& file, Config* out, std::string* error) {
     *out = Config{};
-    std::ifstream stream(file, std::ios::binary);
-    if (!stream) {
-        *error = "Missing: " + to_utf8(file);
-        return false;
-    }
     toml::table t;
-    try {
-        t = toml::parse(stream, to_utf8(file));
-    } catch (const toml::parse_error& e) {
-        *error = to_utf8(file.filename()) + ": " + std::string(e.description());
-        return false;
-    }
-    std::error_code ec;
+    if (!parse(file, &t, error)) return false;
     Config& c = *out;
-    c.root = fs::absolute(file, ec).parent_path().lexically_normal();
+    c.root = folder_of(file);
     auto text = [](const toml::node_view<toml::node>& n, const char* otherwise = "") {
         return n.value_or(std::string(otherwise));
     };
@@ -202,6 +211,56 @@ bool read_config(const fs::path& file, Config* out, std::string* error) {
         return false;
     }
     return true;
+}
+
+bool read_library(const fs::path& file, Library* out, std::string* error) {
+    *out = Library{};
+    toml::table t;
+    if (!parse(file, &t, error)) return false;
+    const toml::array* games = t["games"].as_array();
+    if (!games) {
+        Config c;
+        if (!read_config(file, &c, error)) return false;
+        out->title = c.title;
+        out->data = c.data;
+        out->games.push_back(std::move(c));
+        return true;
+    }
+    const fs::path root = folder_of(file);
+    out->title = t["title"].value_or(std::string("Games"));
+    out->data = resolve(root, t["paths"]["data"].value_or(std::string("data")));
+    const fs::path runner = resolve(root, t["paths"]["runner"].value_or(std::string()));
+    for (const auto& g : *games) {
+        Config c;
+        if (!read_config(resolve(root, g.value_or(std::string())), &c, error)) return false;
+        if (!runner.empty()) c.runner = runner;
+        // A save, its backups and start.txt are found by their folder.
+        for (const Config& other : out->games)
+            if (other.data == c.data) {
+                *error = other.title + " and " + c.title + " have the same data folder: " +
+                         to_utf8(c.data);
+                return false;
+            }
+        out->games.push_back(std::move(c));
+    }
+    if (out->games.empty()) *error = to_utf8(file.filename()) + ": no games";
+    return !out->games.empty();
+}
+
+int last_game(const Library& library) {
+    if (library.games.size() == 1) return 0;
+    std::ifstream f(library.data / "last-game.txt", std::ios::binary);
+    std::string sha1;
+    f >> sha1;
+    for (size_t i = 0; i < library.games.size(); ++i)
+        if (library.games[i].sha1 == sha1) return static_cast<int>(i);
+    return -1;
+}
+
+void note_last_game(const Library& library, int index) {
+    if (library.games.size() == 1) return;
+    const std::string line = library.games[static_cast<size_t>(index)].sha1 + "\n";
+    write_all(library.data / "last-game.txt", line.data(), line.size());
 }
 
 const char* file_label(File file) {
@@ -540,6 +599,22 @@ std::string file_when(const fs::path& path) {
     const auto when = std::chrono::system_clock::now() -
                       std::chrono::duration_cast<std::chrono::system_clock::duration>(ago);
     return format_time(std::chrono::system_clock::to_time_t(when), "%b %d %H:%M");
+}
+
+Place last_place(const Config& config) {
+    for (const char* name : {"auto", "auto-previous"}) {
+        const fs::path base = config.states_path() / name;
+        auto with = [&](const char* extension) { return fs::path(base).concat(extension); };
+        Place p{{}, file_when(with(".nss")), with(".png")};
+        if (p.when.empty()) continue;
+        std::ifstream f(with(".txt"), std::ios::binary);
+        for (std::string line; std::getline(f, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("title=", 0) == 0) p.title = line.substr(6);
+        }
+        return p;
+    }
+    return {};
 }
 
 std::string now_stamp() { return format_time(std::time(nullptr), "%Y%m%d-%H%M%S"); }

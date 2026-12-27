@@ -58,6 +58,45 @@ int main(int argc, char** argv) {
     CHECK(!read_config(dir / "none.toml", &c, &error) && !error.empty());
     CHECK(read_config(dir / "start.toml", &c, &error));
 
+    // Several games in one window: their runner is the list's, each keeps
+    // its own files, and no two may share them.
+    {
+        Library l;
+        CHECK(read_library(dir / "start.toml", &l, &error) && l.games.size() == 1 &&
+              l.title == "A Game" && last_game(l) == 0);
+        std::string text(reinterpret_cast<const char*>(get(dir / "start.toml").data()),
+                         get(dir / "start.toml").size());
+        fs::create_directories(dir / "second");
+        const std::string other(40, 'b');
+        text.replace(text.find(sha1), 40, other);
+        text.replace(text.find("A Game"), 6, "B Game");
+        std::ofstream(dir / "second" / "start.toml", std::ios::binary) << text;
+        std::ofstream(dir / "both.toml")
+            << "title = \"Both\"\ngames = [\"start.toml\", \"second/start.toml\"]\n"
+               "[paths]\nrunner = \"both.exe\"\ndata = \"both\"\n";
+        CHECK(read_library(dir / "both.toml", &l, &error) && l.games.size() == 2 &&
+              l.title == "Both");
+        CHECK(l.games.size() == 2 && l.games[1].title == "B Game" &&
+              l.games[1].runner.filename() == "both.exe" && l.games[0].data != l.games[1].data);
+        CHECK(last_game(l) == -1);
+        note_last_game(l, 1);
+        CHECK(last_game(l) == 1);
+        std::ofstream(dir / "same.toml") << "games = [\"start.toml\", \"start.toml\"]\n";
+        CHECK(!read_library(dir / "same.toml", &l, &error) &&
+              error.find("same data folder") != std::string::npos);
+        std::ofstream(dir / "gone.toml") << "games = [\"none.toml\"]\n";
+        CHECK(!read_library(dir / "gone.toml", &l, &error));
+
+        CHECK(last_place(c).when.empty());
+        fs::create_directories(c.states_path());
+        put(c.states_path() / "auto-previous.nss", {1});
+        std::ofstream(c.states_path() / "auto-previous.txt") << "title=The bar\nx=1\n";
+        CHECK(last_place(c).title == "The bar" && !last_place(c).when.empty());
+        put(c.states_path() / "auto.nss", {1});
+        CHECK(last_place(c).title.empty() && last_place(c).picture.filename() == "auto.png");
+        fs::remove_all(c.states_path());
+    }
+
     // Game files.
     auto rom_note = [&](const std::vector<uint8_t>& d) {
         put(dir / "x.nds", d);

@@ -1,6 +1,8 @@
 /* Title plugin ABI: game-specific code built from a title repository into its
  * runner (CMake NDS_TITLE_PLUGIN_DIR), for opt-in presentation and input
- * layers ("remaster" features) on top of the exact machine.
+ * layers ("remaster" features) on top of the exact machine. A runner for
+ * several titles takes one from each (NDS_TITLE_PLUGIN_DIRS); they share a
+ * program, so keep C++ names in a namespace of the title's own.
  *
  * A plugin observes the guest and hands back the input for each frame, the
  * same kind of state a player produces (buttons and the stylus). Where input
@@ -444,7 +446,8 @@ typedef struct NdsTitlePlugin {
 /* NdsTitlePlugin has options, get_option, set_option and describe. */
 #define NDS_PLUGIN_HAS_OPTIONS 1
 
-/* Exported by the plugin library. */
+/* Exported by the plugin library (renamed by the runner's build, so that
+ * several can be linked: define it under this name). */
 const NdsTitlePlugin* nds_title_plugin(void);
 
 #ifdef __cplusplus

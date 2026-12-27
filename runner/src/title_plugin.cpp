@@ -17,7 +17,8 @@
 #include "nds_title_plugin.h"
 
 #ifndef NDS_HAVE_TITLE_PLUGIN
-extern "C" const NdsTitlePlugin* nds_title_plugin(void) { return nullptr; }
+const NdsTitlePluginEntry g_nds_title_plugins[] = {nullptr};
+const unsigned g_nds_title_plugin_count = 0;
 #endif
 
 namespace {
@@ -185,8 +186,16 @@ const NdsTitleHost kHost = {NDS_TITLE_PLUGIN_ABI, host_read, host_frame,
 
 bool nds_title_plugin_init(const std::string& rom_sha1, bool enabled) {
     g_plugin = nullptr;
-    const NdsTitlePlugin* plugin = nds_title_plugin();
-    if (!plugin) return false;
+    const NdsTitlePlugin* plugin = nullptr;
+    for (unsigned i = 0; i < g_nds_title_plugin_count && !plugin; ++i) {
+        const NdsTitlePlugin* p = g_nds_title_plugins[i]();
+        if (p && p->rom_sha1 && rom_sha1 == p->rom_sha1) plugin = p;
+    }
+    if (!plugin) {
+        if (g_nds_title_plugin_count)
+            std::fprintf(stderr, "[plugin] none built in is for this ROM\n");
+        return false;
+    }
     if (!enabled) {
         std::fprintf(stderr, "[plugin] %s built in, disabled\n", plugin->name);
         return false;
@@ -194,11 +203,6 @@ bool nds_title_plugin_init(const std::string& rom_sha1, bool enabled) {
     if (plugin->abi != NDS_TITLE_PLUGIN_ABI) {
         std::fprintf(stderr, "[plugin] %s: ABI %u, runner has %u; not started\n",
                      plugin->name, plugin->abi, NDS_TITLE_PLUGIN_ABI);
-        return false;
-    }
-    if (!plugin->rom_sha1 || rom_sha1 != plugin->rom_sha1) {
-        std::fprintf(stderr, "[plugin] %s: written for another ROM; not started\n",
-                     plugin->name);
         return false;
     }
     g_plugin = plugin;

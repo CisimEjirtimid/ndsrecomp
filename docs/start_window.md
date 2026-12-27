@@ -79,4 +79,29 @@ env = { NAME = "{path}" }
 `"{profile}/name"`: that is also what a copy of a profile takes along. The files, `--save-path`,
 `--savestate-dir` and `--continue` are passed by the window itself.
 
+## Several games
+
+One window can start several games. Its config lists theirs, each a config as
+above:
+
+```toml
+title = "Both games"
+games = ["../one/start.toml", "../two/start.toml"]
+
+[paths]
+runner = "build/nds_runner.exe"   # plays them all, in place of each one's own
+data = "data"                     # last-game.txt, the game played last
+```
+
+It asks which game the first time, then opens on the one played last, with
+"Change game" in the list. Every game keeps its own save, profiles,
+savestates and settings, so no two may have the same `data` folder. The BIOS
+and firmware files chosen for one are taken for the others, and a game file
+dropped on the window goes to the game it belongs to.
+
+A runner for several games is configured with parallel lists,
+`NDS_TITLE_BANK_DIRS` and `NDS_TITLE_ROM_SHA1S`, and `NDS_TITLE_PLUGIN_DIRS`
+for their plugins (`runner/CMakeLists.txt`); the game file decides which are
+used.
+
 Tested by `runner/tests/start_files_test.cpp` (all of it but the window).
