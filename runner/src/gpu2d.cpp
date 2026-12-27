@@ -1861,7 +1861,12 @@ void hd_capture_end_frame(uint32_t buffer) {
     ++g_hdcap_stats.frames;
     const uint32_t cap = f.lines[0].capture;
     const bool src_a_3d = (cap & 0x01000000u) != 0;
-    g_hdcap_bank = (cap >> 16) & 3u;
+    // A game drawing 3D on both screens captures into two banks in turn. The
+    // shadow stands for one bank only, and a capture from source A alone
+    // passes the check below whatever the bank held before.
+    const uint32_t bank = (cap >> 16) & 3u;
+    if (bank != g_hdcap_bank) g_hdcap_shadow_valid = false;
+    g_hdcap_bank = bank;
     const uint16_t* const vram = reinterpret_cast<const uint16_t*>(
         nds_vram_bank_data(g_hdcap_bank));
     // The native model of this frame's capture must reproduce the bank the
