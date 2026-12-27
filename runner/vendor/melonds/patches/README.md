@@ -11,6 +11,54 @@ patch here against the committed file, or re-copy from
 `ndsref/third_party/melonDS` (pinned tag `1.0rc`,
 `e3fa6f4224e0d706df3ee262ae41cfb0deadc593`) and diff.
 
+## 0025-native-gl-depth-equality.patch
+
+2026-11-12: native GL evaluates equality polygons against the inclusive
+Z ±512 / W ±255 depth band. Each polygon observes preceding depth writes;
+overlapping equality polygons cannot share a stale reference. Shadow masks
+retain their inverted depth-failure stencil behavior.
+
+Drivers with OpenGL 4.5 or ARB_texture_barrier can read the same pixel's
+depth after a texture barrier for verified convex, nonoverlapping polygon
+draws. The OpenGL 4.3 fallback copies the polygon's bounded depth area into
+a distinct image. Lines and nonconvex polygons also use that fallback.
+The extension and entry point are checked once per renderer construction.
+Guest capture continues through the existing integer reference renderer.
+
+The focused native GL test covers both band boundaries, depth writes between
+overlapping polygons, translucent draws, shadow masks and identical images
+from the barrier and copy paths.
+
+## 0022-native-gl-runner-adapter.patch
+
+`GPU3D_OpenGL.{cpp,h}`: import the pinned native GL rasterizer and adapt its
+flat texture/palette inputs, 256..448-wide surfaces, RGB6/alpha5 and packed
+polygon-ID transport, normalized HD output and resource destruction. The
+upstream shaders remain byte-identical. Clear-bitmap rendering, which is
+unimplemented upstream in this backend, uses the retained software renderer.
+`GPU3D_OpenGL_Output.h` supplies the new output shaders. The independent
+`CaptureReference` adapter anchors guest VRAM capture to a frozen integer
+software job; it does not read the native output or internal resolution.
+
+## 0023-capture-view-versions.patch
+
+2026-10-22: the project GPU shim gains host-only texture/palette coherent-view
+versions. The bridge advances each version when its coherent bytes change.
+The explicit `NDS_CAPTURE_VIEW_REUSE` experiment uses them to retain an owned,
+immutable capture snapshot when bytes are unchanged. The versions are derived
+host history, are not modeled GPU state, and do not enter the serializer.
+Capture reset/load invalidates the snapshot independently of these versions.
+
+## 0024-native-gl-hd-color-transport.patch
+
+2026-10-27: the project-owned normalized HD output shader now preserves
+the compute backend's BGR transport. The shared presenter reverses these
+channels to recover the native integer RGB6 order; applying the native
+packing swizzle here as well inverted red and blue only in HD presentation.
+The native readback and guest capture paths are unchanged. An actual-GL
+test runs both production output shaders on an asymmetric color fixture and
+checks their decoded RGB6 agreement.
+
 ## 0001-wifi-ap-identity.patch
 
 `src/WifiAP.cpp`: changes the hardcoded AP identity from melonDS's default
@@ -450,7 +498,45 @@ Together with the runner bridge marking a peer only after receipt of a
 validated local datagram, this gives the save-state guard an explicit peer
 start/end lifecycle without treating UDP `sendto()` success as a connection.
 
-## 0020-gpu3d-compute-texture-filtering.patch
+## 0020-gpu3d-decoded-command-ingress.patch
+
+2026-10-18: `GPU3D.cpp/.h` add a decoded-word FIFO entry point and expose the
+existing command parameter-count table. The original `WriteToGXFIFO` remains
+unchanged and is the differential reference. The separate GPL-covered
+`GPU3D_CommandBatch.h` adapts that parser into a bounded source-generation and
+decoder-context cache. It caches decoded command identities, not geometry or
+rendering results. Matrix/test busy flags, FIFO/stall handling and the geometry
+executor continue through `CmdFIFOWrite` and `Run`. The runner uses the adapter
+only in the build-selected MPH submission HLE configuration.
+
+## 0021-gpu3d-projection-cache.patch
+
+2026-10-18: extracts the existing viewport projection into `ProjectVertex`,
+retaining the exact integer body, and optionally memoizes its results through
+the separate GPL-covered `GPU3D_ProjectionCache.h`. Full clip-position,
+viewport, output-width and guest-wide-mode keys qualify hits. Zero-W behavior
+is retained. Reset and load discard derived entries. The bridge enables this
+only in the MPH submission HLE build; focused tests compare it with caching
+disabled. FIFO/device timing and polygon processing are unchanged.
+
+## 0026-native-gl-signed-screen-coordinates.patch
+
+2026-11-16: preserves signed screen X/Y independently of unsigned depth and W
+when packing vertices for NativeGL. Slight negative clipping coordinates no
+longer wrap into distant screen positions or overwrite the paired coordinate.
+Polygon centers use signed accumulation, and both Z/W vertex shaders sign-extend
+the screen components.
+
+## 0027-gpu3d-title-plugin-hooks.patch
+
+`src/GPU3D.{h,cpp}` and `src/GPU3D_Soft.cpp`: what the title plugin API
+needs from the 3D engine. A quarter-turn host view roll applied where
+vertices are projected (inside `ProjectVertex`, so the projection cache's
+key carries the roll), hiding polygons by texture, and hiding them with
+their depth kept (`Polygon::HostDepthOnly`). All are off unless a plugin
+asks; the emulated geometry state is never changed.
+
+## 0028-gpu3d-compute-texture-filtering.patch
 
 `src/GPU3D_Compute.{h,cpp}` and `src/GPU3D_Compute_shaders.h`: an optional
 host texture filter for the compute renderer (`TextureFiltering`, set per
@@ -467,21 +553,6 @@ polygon now carries (`RenderPolygon::TexFlags`, bit 4 for the graded-alpha
 formats A3I5 and A5I3). Every other format keeps its alpha cut out at half
 coverage, so opaque polygons stay opaque and translucency sorting is
 untouched. Off, the sampling is byte-for-byte the previous `texture()` call;
-the software renderer never filters.
-
-## 0021-gpu3d-compute-rasterise-dispatch-rows.patch
-
-`src/GPU3D_Compute.{h,cpp}` and `src/GPU3D_Compute_shaders.h`: the
-rasterise pass runs one work group for each work tile of a variant, and
-upstream dispatches them along one dimension (`VariantWorkCount[i]`, read
-as `(1, 1, count)`). OpenGL guarantees 65535 work groups in a dimension; a
-variant covering the screen has that many work tiles past 6x internal
-resolution (73,728 at 8x of a 384-wide raster), and the tiles beyond the
-limit are not rasterised or the dispatch is dropped, which shows as tile
-garbage. `CalcOffsets` now also writes each variant's dispatch as rows of
-1024 work tiles (`BinResultHeader::VariantDispatch`, `(1, rows, row
-length, count)`; a separate array, since that pass adds to
-`VariantWorkCount[1].w` atomically), the rasterise pass is dispatched from
-it and numbers its work tile from the row and column, leaving the last
-row's spare groups at once. Up to 1024 work tiles in a variant the dispatch
-is the one upstream made.
+the software renderer never filters. The patch also carries the
+compute side of 0027's depth-only polygons (attribute bit 31), so it
+applies after it.

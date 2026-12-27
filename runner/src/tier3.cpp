@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -25,8 +27,12 @@
 #include "coverage_manifest.h"
 #include "live_overlay.h"
 #include "emu_profile.h"
+#if defined(NDS_PLATFORM_EXTENSION)
+#include "platform_extension.h"
+#endif
 
 using armv4t::CPUState;
+using armv4t::PackedCpuStateView;
 using armv4t::Interpreter;
 using armv4t::Instr;
 
@@ -72,7 +78,8 @@ void coverage_note(uint32_t pc, bool thumb, uint8_t kind, uint32_t caller) {
                           static_cast<uint8_t>(thumb ? 1u : 0u), kind});
 }
 
-uint32_t pack_cpsr(const CPUState& c) {
+template<class State>
+uint32_t pack_cpsr(const State& c) {
     return (uint32_t(c.cpsr.n) << 31) | (uint32_t(c.cpsr.z) << 30) |
            (uint32_t(c.cpsr.c) << 29) | (uint32_t(c.cpsr.v) << 28) |
            (uint32_t(c.cpsr.q) << 27) |
@@ -93,7 +100,8 @@ bool static_bios_pc(uint32_t pc) {
         : (pc < 0x00004000u);
 }
 
-void trace_push(const CPUState& c, uint8_t phase, uint32_t pc,
+template<class State>
+void trace_push(const State& c, uint8_t phase, uint32_t pc,
                 uint32_t raw, uint32_t next_pc, uint8_t result) {
     Tier3TraceEvent& e = g_trace[g_trace_w];
     e.seq = ++g_trace_seq;
@@ -229,9 +237,22 @@ void sync_out(const CPUState& c) {
     }
 }
 
+void sync_out(const PackedCpuStateView& c) { c.publish_control(); }
+
+template<class State> State initial_state() {
+    if constexpr (std::is_same_v<State, PackedCpuStateView>) {
+        return PackedCpuStateView(g_cpu);
+    } else {
+        CPUState c;
+        sync_in(c);
+        return c;
+    }
+}
+
 }  // namespace
 
-void tier3_run(uint32_t /*entry*/) {
+template<class State>
+static void tier3_run_impl(uint32_t /*entry*/, bool single_step) {
     const uint32_t cpu_index = g_nds_active == NDS_ARM7 ? 1u : 0u;
     // TIER-3 INTERPRETER, carved exclusively out of NDS_EMU_EXEC_*. Before
     // this the interpreter had instruction and entry COUNTS but no host-time
@@ -282,8 +303,9 @@ void tier3_run(uint32_t /*entry*/) {
             TIER3_COVERAGE_ROOT, g_cpu.R[14]);
     }
     ++g_stats.entries[cpu_index];
-    CPUState ic;
-    sync_in(ic);
+    if constexpr (std::is_same_v<State, PackedCpuStateView>)
+        ++g_stats.canonical_entries[cpu_index];
+    auto ic = initial_state<State>();
     const bool trace_this_entry =
         g_runtime_deep_trace &&
         ((g_nds_active == NDS_ARM9) || trace_pc(ic.R[15]));
@@ -395,20 +417,17 @@ void tier3_run(uint32_t /*entry*/) {
             }
             pending_entry = false;
         }
-        if (covered) {
+        if (covered && !single_step) {
             nds_preserve_unwind_state();
             break;
         }
-        // Only RAM-resident copied code belongs to Tier 3 (main RAM, WRAM,
-        // or ARM9 ITCM); anything else is a genuine gap. The bus owns the
-        // memory map, so ask it (covers the ITCM mirror the firmware uses
-        // for its IRQ handler).
+        // The bus owns executable mappings for both CPUs. An instruction
+        // coverage miss needs neither a previous write nor a discovery flag.
         const uint32_t fetch_addr = pc & (thumb ? ~1u : ~3u);
         const uint32_t fetch_size = thumb ? 2u : 4u;
-        if (!bus_range_has_write_provenance(fetch_addr, fetch_size) &&
-            !(g_discover_static_misses && static_bios_pc(pc & ~1u))) {
-            // Hand the invalid/static target back to the scheduler so the
-            // normal dispatcher can resolve it or report a real miss. Never
+        if (!bus_range_is_executable(fetch_addr, fetch_size)) {
+            // Hand the invalid target back to the scheduler so the normal
+            // dispatcher can report the real mapping fault. Never
             // return normally into the stale host frame that entered Tier 3.
             nds_preserve_unwind_state();
             break;
@@ -555,8 +574,8 @@ void tier3_run(uint32_t /*entry*/) {
         }
 
         // Discovery-only: every previously uncovered immutable-ROM branch is
-        // a candidate static entry. Log it, but never auto-promote it; normal
-        // execution remains fatal until the target is validated and folded.
+        // a candidate static entry. Log it, but never auto-promote it; the
+        // counted instruction floor remains available without discovery.
         if (g_discover_static_misses && r == Interpreter::Result::Branched &&
             static_bios_pc(ic.R[15] & ~1u) &&
             !nds_has_bank(ic.R[15] & ~1u, ic.cpsr.t ? 1 : 0)) {
@@ -570,6 +589,15 @@ void tier3_run(uint32_t /*entry*/) {
             case Interpreter::Result::Branched:
                 break;
             case Interpreter::Result::Swi:
+#if defined(NDS_PLATFORM_EXTENSION)
+                sync_out(ic);
+                if (nds_platform_swi(in.swi_imm)) {
+                    if (nds_platform_stopped()) return;
+                    for (int i = 0; i < 15; ++i) ic.R[i] = g_cpu.R[i];
+                    ic.R[15] = pc + (thumb ? 2u : 4u);
+                    break;
+                }
+#endif
                 // PC was not advanced by step(); LR_svc = next instruction.
                 Interpreter::enter_swi(ic, pc + (thumb ? 2u : 4u), thumb);
                 ic.R[15] = nds_exception_base() + 0x08u;
@@ -626,6 +654,7 @@ void tier3_run(uint32_t /*entry*/) {
         // next iterations can skip it entirely. Only from the polled path:
         // if poll_after was false we did not scan, so we have established
         // nothing and must not republish.
+        if (single_step) break;
         if (poll_after) runtime_publish_fast_limit();
         if (++guard > 50'000'000) {
             sync_out(ic);
@@ -638,6 +667,31 @@ void tier3_run(uint32_t /*entry*/) {
         trace_push(ic, 3, ic.R[15], 0, ic.R[15], 0);
     sync_out(ic);
 }
+
+bool tier3_canonical_state_enabled() {
+#ifdef NDS_TIER3_CANONICAL_STATE
+    // Fixed for the process: selection never changes halfway through a slice.
+    static const bool enabled = [] {
+        const char* value = std::getenv("NDS_TIER3_CANONICAL_STATE");
+        return !value || value[0] != '0';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+static void tier3_selected(uint32_t pc, bool single_step) {
+#ifdef NDS_TIER3_CANONICAL_STATE
+    if (tier3_canonical_state_enabled()) {
+        tier3_run_impl<PackedCpuStateView>(pc, single_step);
+        return;
+    }
+#endif
+    tier3_run_impl<CPUState>(pc, single_step);
+}
+void tier3_run(uint32_t pc) { tier3_selected(pc, false); }
+void tier3_step_one(uint32_t pc) { tier3_selected(pc, true); }
 
 uint32_t tier3_debug_trace_copy(Tier3TraceEvent* out, uint32_t max_entries) {
     if (!out || max_entries == 0) return 0;

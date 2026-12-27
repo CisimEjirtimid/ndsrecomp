@@ -19,6 +19,12 @@
 
 #define NDS_RUNTIME_CALL_STACK_CAPACITY 16384u
 
+// ARM9 clocks per system clock, as a power of two. The DS runs its ARM9 at
+// twice the 33 MHz bus; a platform with a faster ARM9 builds with 2.
+#ifndef NDS_ARM9_CLOCK_SHIFT
+#define NDS_ARM9_CLOCK_SHIFT 1
+#endif
+
 #include "runtime_arm_types.h"
 
 #ifdef __cplusplus
@@ -119,6 +125,7 @@ typedef struct NdsDispatchEntry {
 // design.
 #define NDS_LIVE_BANK_ABI_VERSION 6u
 #define NDS_LIVE_BANK_FLAG_DEPENDENCY_CLOSURE 0x00000001u
+#define NDS_LIVE_BANK_FLAG_PREWRITE_AUDIO 0x00000002u
 
 typedef struct NdsBusFastWin NdsBusFastWin;
 
@@ -220,8 +227,26 @@ void     bus_write_u8_slow (uint32_t addr, uint8_t  val);
 // The static runtime uses this to invalidate the currently executing
 // provenance-validated bank without polling page vectors per instruction.
 void runtime_note_code_write(void);
+// Exact physical cells touched by this write, after their generation bumps.
+// Aliased virtual addresses share these cells. The addressless entry above
+// remains conservative for backing replacement and older compiled banks.
+void runtime_note_code_write_pages(const uint32_t* first, uint32_t count);
 void runtime_note_live_write(uint32_t addr, uint32_t width,
                              uint32_t old_value, uint32_t new_value);
+// Physical pre-mutation observation. Publication below remains post-mutation.
+void runtime_before_ram_write(const uint8_t* bytes, uint32_t size, uint64_t system_time);
+extern uint64_t g_bus_master_write_timestamp;
+#if defined(NDS_OFFLINE_ARM7)
+extern unsigned long long g_runtime_cycles;
+static inline uint64_t runtime_ram_write_time(void) {
+    return g_bus_master_write_timestamp != UINT64_MAX ? g_bus_master_write_timestamp :
+        (g_nds_active == NDS_ARM9 ? g_runtime_cycles >> 1u : g_runtime_cycles);
+}
+#endif
+// Optional native RAM stores may publish directly only within this qualified
+// execution window. The coverage epoch remains part of every store transaction.
+uint64_t* runtime_native_store_epoch(void);
+uint32_t runtime_native_store_window(void);
 
 // Deep-trace policy flag — full declaration/comment further down; the
 // inline fast paths and Tier 3 need it in scope here.
@@ -241,6 +266,11 @@ typedef struct NdsBusFastWin {
 extern NdsBusFastWin g_busf_main;        // 0x02000000..0x02FFFFFF, both CPUs
 extern NdsBusFastWin g_busf_wram_lo[2];  // 0x03000000..0x037FFFFF, per CPU
 extern NdsBusFastWin g_busf_wram_hi[2];  // 0x03800000..0x03FFFFFF, per CPU
+#if defined(NDS_BANKED_WRAM)
+// A platform with movable work RAM maps 0x03000000..0x03FFFFFF in 32 KiB
+// units instead of the two windows above (platform_extension.h).
+extern NdsBusFastWin g_busf_bank[2][512];
+#endif
 extern NdsBusFastWin g_busf_itcm;        // ARM9 ITCM (guarded by the limit)
 extern NdsBusFastWin g_busf_dtcm;        // ARM9 DTCM (non-mirrored window)
 extern uint32_t g_busf_itcm_limit;       // virtual span; 0 = disabled
@@ -267,6 +297,13 @@ static inline const NdsBusFastWin* nds_busf_classify(uint32_t addr,
         *off = addr & g_busf_main.mask;
         return &g_busf_main;
     }
+#if defined(NDS_BANKED_WRAM)
+    if (addr - 0x03000000u < 0x01000000u) {
+        const NdsBusFastWin* w = &g_busf_bank[g_nds_active][(addr >> 15) & 511u];
+        *off = addr & w->mask;
+        return w;
+    }
+#endif
     if (addr - 0x03000000u < 0x00800000u) {
         const NdsBusFastWin* w = &g_busf_wram_lo[g_nds_active];
         *off = addr & w->mask;
@@ -292,7 +329,7 @@ static inline void nds_busf_note_write(const NdsBusFastWin* w, uint32_t off,
         const uint32_t g = w->gen[page] + 1u;
         w->gen[page] = g ? g : 1u;
     }
-    runtime_note_code_write();
+    runtime_note_code_write_pages(w->gen + first, last - first + 1u);
     {
         uint32_t i;
         for (i = 0; i < width; ++i) w->written[off + i] = 1u;
@@ -344,6 +381,9 @@ static inline void bus_write_u32(uint32_t addr, uint32_t val) {
                 memcpy(&old_value, w->data + off, 4);
                 runtime_note_live_write(addr, 4u, old_value, val);
             }
+#if defined(NDS_OFFLINE_ARM7)
+            runtime_before_ram_write(w->data + off, 4u, runtime_ram_write_time());
+#endif
             memcpy(w->data + off, &val, 4);
             nds_busf_note_write(w, off, 4u);
             return;
@@ -362,6 +402,9 @@ static inline void bus_write_u16(uint32_t addr, uint16_t val) {
                 memcpy(&old_value, w->data + off, 2);
                 runtime_note_live_write(addr, 2u, old_value, val);
             }
+#if defined(NDS_OFFLINE_ARM7)
+            runtime_before_ram_write(w->data + off, 2u, runtime_ram_write_time());
+#endif
             memcpy(w->data + off, &val, 2);
             nds_busf_note_write(w, off, 2u);
             return;
@@ -377,6 +420,9 @@ static inline void bus_write_u8(uint32_t addr, uint8_t val) {
         if (w && w->data) {
             if (addr >= 0x027E0000u && addr < 0x027E0040u)
                 runtime_note_live_write(addr, 1u, w->data[off], val);
+#if defined(NDS_OFFLINE_ARM7)
+            runtime_before_ram_write(w->data + off, 1u, runtime_ram_write_time());
+#endif
             w->data[off] = val;
             nds_busf_note_write(w, off, 1u);
             return;
@@ -469,9 +515,10 @@ NDS_MACHINERY_INLINE uint32_t runtime_mem_cycles(uint32_t addr, uint32_t width,
         {
             const uint32_t main_ram = (addr - 0x02000000u) < 0x01000000u;
             const uint32_t pal_vram = (addr - 0x05000000u) < 0x02000000u;
-            if (sequential) return (main_ram || pal_vram) ? 4u : 2u;
-            if (width >= 4u) return main_ram ? 18u : (pal_vram ? 10u : 8u);
-            return main_ram ? 16u : 8u;
+            // Costs for an ARM9 at twice the bus clock, scaled to its real rate.
+            if (sequential) return ((main_ram || pal_vram) ? 4u : 2u) << (NDS_ARM9_CLOCK_SHIFT - 1);
+            if (width >= 4u) return (main_ram ? 18u : (pal_vram ? 10u : 8u)) << (NDS_ARM9_CLOCK_SHIFT - 1);
+            return (main_ram ? 16u : 8u) << (NDS_ARM9_CLOCK_SHIFT - 1);
         }
     }
     g_last_data_addr[1] = addr;
@@ -741,8 +788,8 @@ void runtime_discovery_note_static(uint32_t pc, uint32_t thumb);
 void runtime_dispatch_with_exchange(uint32_t target_pc);
 void runtime_dispatch_miss(uint32_t target_pc);
 // A generated owner received a PC for which it has no real resume label.
-// Written executable RAM may fall back to Tier 3; clean, MMIO, and unmapped
-// targets remain fatal. This deliberately bypasses candidate lookup to avoid
+// Mapped executable memory falls back to Tier 3; MMIO and unmapped targets
+// retain fault handling. This deliberately bypasses candidate lookup to avoid
 // recursively selecting the same malformed owner row.
 void runtime_dispatch_bad_entry(uint32_t target_pc);
 // Live-overlay control-transfer diagnostic ring. Emitted at every guest

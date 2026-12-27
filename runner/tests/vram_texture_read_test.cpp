@@ -17,6 +17,11 @@ std::atomic<uint32_t> nds_gpu2d_staged_captures{0};
 void nds_gpu2d_drain(uint32_t) {}
 // POWCNT1 (engine B's VRAM access): both engines on.
 uint16_t nds_powercontrol9() { return 0x820F; }
+// vram.cpp stamps mapping changes with the display position and tells the
+// dispatcher about code writes.
+uint64_t nds_io_display_frame() { return 0; }
+uint16_t nds_io_vcount() { return 0; }
+extern "C" void runtime_note_code_write(void) {}
 
 namespace {
 

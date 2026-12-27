@@ -1,0 +1,373 @@
+diff --git a/src/GPU3D.cpp b/src/GPU3D.cpp
+index a0504f9..e75fb90 100644
+--- a/src/GPU3D.cpp
++++ b/src/GPU3D.cpp
+@@ -503,6 +503,7 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
+             file->Bool32(&poly->PerspectiveProjection);
+         else if (!file->Saving)
+             poly->PerspectiveProjection = false;
++        if (!file->Saving) poly->HostRolled = false;
+ 
+         file->Bool32(&poly->IsShadowMask);
+         file->Bool32(&poly->IsShadow);
+@@ -1231,6 +1232,7 @@ void GPU3D::SubmitPolygon() noexcept
+ 
+     poly->FacingView = facingview;
+     poly->PerspectiveProjection = perspective_projection;
++    poly->HostRolled = HostViewRollActive();
+ 
+     u32 texfmt = (TexParam >> 26) & 0x7;
+     u32 polyalpha = (CurPolygonAttr >> 16) & 0x1F;
+@@ -1380,7 +1382,7 @@ void GPU3D::ProjectVertex(Vertex* vtx) noexcept
+     if (NativeProjectionCache.enabled) {
+         for (unsigned i = 0; i < 4; ++i) key[i] = static_cast<u32>(vtx->Position[i]);
+         for (unsigned i = 0; i < 6; ++i) key[i + 4] = Viewport[i];
+-        key[10] = RenderWidth; key[11] = GuestWideProjection;
++        key[10] = RenderWidth; key[11] = (GuestWideProjection ? 1u : 0u) | (HostViewRollActive() ? u32(HostViewRoll) << 1 : 0u);
+         if (const auto* hit = NativeProjectionCache.find(key)) {
+             vtx->FinalPosition[0] = (*hit)[0]; vtx->FinalPosition[1] = (*hit)[1];
+             // The reference leaves hires coordinates alone for zero W.
+@@ -1396,7 +1398,13 @@ void GPU3D::ProjectVertex(Vertex* vtx) noexcept
+     // thus, if W is greater than 0xFFFF, some precision is sacrificed
+     // to make the numbers fit into the divider
+     u32 viewport_width, viewport_x;
+-    if (GuestWideProjection)
++    if (HostViewRollActive())
++    {
++        // SubmitVertex already scaled the turned clip X to the band.
++        viewport_x = 0;
++        viewport_width = RenderWidth;
++    }
++    else if (GuestWideProjection)
+     {
+         // Guest screen X 0..256 already means the whole RenderWidth band,
+         // so every viewport maps linearly onto it. The end is derived from
+@@ -1474,7 +1482,26 @@ void GPU3D::SubmitVertex() noexcept
+     // depth, guest matrices, and hardware registers remain unchanged.
+     // Skipped under GuestWideProjection: the guest's own frustum is already
+     // band-wide there, and applying both widenings compounds the FOV.
+-    if (!GuestWideProjection &&
++    if (HostViewRollActive())
++    {
++        // Turn the view a quarter (or three quarters) turn in clip space;
++        // the winding is preserved. The turned view fills the viewport's
++        // lines (its turned height scaled to Viewport[5]); clip X then
++        // spans the whole band with square pixels, so the turned width
++        // takes turned_w * Viewport[5] / turned_h band pixels and the rest
++        // of the band is extra scenery to the sides.
++        const s32 x = vertextrans->Position[0], y = vertextrans->Position[1];
++        const s32 tx = HostViewRoll == 1 ? -y : HostViewRoll == 3 ? y : -x;
++        const s32 ty = HostViewRoll == 1 ? x : HostViewRoll == 3 ? -x : -y;
++        const bool sideways = (HostViewRoll & 1) != 0;
++        const s64 turned_w = sideways ? Viewport[5] : Viewport[4];
++        const s64 turned_h = sideways ? Viewport[4] : Viewport[5];
++        vertextrans->Position[0] = static_cast<s32>(
++            (static_cast<s64>(tx) * turned_w * Viewport[5]) /
++            (turned_h * static_cast<s64>(RenderWidth)));
++        vertextrans->Position[1] = ty;
++    }
++    else if (!GuestWideProjection &&
+         RenderWidth > 256 && Viewport[0] == 0 && Viewport[4] == 256)
+         vertextrans->Position[0] = static_cast<s32>(
+             (static_cast<s64>(vertextrans->Position[0]) * 256) /
+@@ -2586,15 +2613,67 @@ void GPU3D::VBlank() noexcept
+         {
+             if (FlushRequest)
+             {
+-                if (NumPolygons)
++                // Host only: polygons a title plugin hides.
++                auto hidden = [this](const Polygon* poly) {
++                    for (size_t h = 0; h + 1 < HostHiddenPolygons.size(); h += 2)
++                        if ((poly->TexParam & HostHiddenPolygons[h]) == HostHiddenPolygons[h + 1])
++                            return true;
++                    return false;
++                };
++                HostFrameTextures.resize(NumPolygons * 2);
++                HostFramePolygons.resize(NumPolygons);
++                for (u32 i = 0; i < NumPolygons; i++)
++                {
++                    const Polygon& poly = CurPolygonRAM[i];
++                    HostFrameTextures[i * 2] = poly.TexParam;
++                    HostFrameTextures[i * 2 + 1] = poly.TexPalette;
++                    HostFramePolygon& out = HostFramePolygons[i];
++                    out.TexParam = poly.TexParam;
++                    out.TexPalette = poly.TexPalette;
++                    out.Attr = poly.Attr;
++                    out.NumVertices = std::min<u32>(poly.NumVertices, 10);
++                    out.Translucent = poly.Translucent;
++                    out.Hidden = hidden(&poly);
++                    for (u32 v = 0; v < out.NumVertices; v++)
++                    {
++                        const Vertex* vtx = poly.Vertices[v];
++                        out.X[v] = vtx->HiresPosition[0];
++                        out.Y[v] = vtx->HiresPosition[1];
++                        out.U[v] = vtx->TexCoords[0];
++                        out.V[v] = vtx->TexCoords[1];
++                    }
++                }
++                u32 opaque = NumOpaquePolygons, kept = NumPolygons;
++                bool depthOnly = false;
++                for (u32 i = 0; i < NumPolygons; i++)
++                    CurPolygonRAM[i].HostDepthOnly = false;
++                if (NumPolygons && !HostHiddenPolygons.empty())
++                {
++                    opaque = kept = 0;
++                    for (u32 i = 0; i < NumPolygons; i++)
++                    {
++                        Polygon* poly = &CurPolygonRAM[i];
++                        if (hidden(poly))
++                        {
++                            // Depth is kept for opaque ones; translucent
++                            // ones (film grain over a picture) are dropped.
++                            if (!HostHiddenKeepDepth || poly->Translucent) continue;
++                            poly->HostDepthOnly = depthOnly = true;
++                        }
++                        kept++;
++                        if (!poly->Translucent || poly->HostDepthOnly) opaque++;
++                    }
++                }
++                if (kept)
+                 {
+                     // separate translucent polygons from opaque ones
+ 
+-                    u32 io = 0, it = NumOpaquePolygons;
++                    u32 io = 0, it = opaque;
+                     for (u32 i = 0; i < NumPolygons; i++)
+                     {
+                         Polygon* poly = &CurPolygonRAM[i];
+-                        if (poly->Translucent)
++                        if (hidden(poly) && !poly->HostDepthOnly) continue;
++                        if (poly->Translucent && !poly->HostDepthOnly)
+                             RenderPolygonRAM[it++] = poly;
+                         else
+                             RenderPolygonRAM[io++] = poly;
+@@ -2603,12 +2682,21 @@ void GPU3D::VBlank() noexcept
+                     // apply Y-sorting
+ 
+                     std::stable_sort(RenderPolygonRAM.begin(),
+-                        RenderPolygonRAM.begin() + ((FlushAttributes & 0x1) ? NumOpaquePolygons : NumPolygons),
++                        RenderPolygonRAM.begin() + ((FlushAttributes & 0x1) ? opaque : kept),
+                         YSort);
++
++                    // Host only: depth-only polygons first, so the depth
++                    // they leave hides what they covered.
++                    if (depthOnly)
++                        std::stable_partition(RenderPolygonRAM.begin(),
++                            RenderPolygonRAM.begin() + opaque,
++                            [](const Polygon* poly) { return poly->HostDepthOnly; });
+                 }
+ 
+-                RenderNumPolygons = NumPolygons;
++                RenderNumPolygons = kept;
+                 RenderFrameIdentical = false;
++                // An empty frame has no polygons to carry the tag.
++                RenderEmptyHostRolled = NumPolygons == 0 && HostViewRollActive();
+             }
+             else
+             {
+@@ -2636,7 +2724,7 @@ void GPU3D::VBlank() noexcept
+             memcpy(&RenderFogDensityTable[1], FogDensityTable, 32);
+             RenderFogDensityTable[33] = FogDensityTable[31];
+ 
+-            RenderClearAttr1 = ClearAttr1;
++            RenderClearAttr1 = HostClearTransparent ? ClearAttr1 & ~0x001F0000u : ClearAttr1;
+             RenderClearAttr2 = ClearAttr2;
+         }
+ 
+@@ -2657,6 +2745,19 @@ void GPU3D::VBlank() noexcept
+ 
+ void GPU3D::VCount215(GPU& gpu) noexcept
+ {
++    // The frame rendered now is what the host's wide image shows until the
++    // next one, so tag it here, not at the swap.
++    ++RenderSerial;
++    RenderedHostRolled = RenderNumPolygons == 0 && RenderEmptyHostRolled;
++    for (u32 i = 0; i < RenderNumPolygons; ++i)
++    {
++        const Polygon* const polygon = RenderPolygonRAM[i];
++        if (polygon && polygon->HostRolled)
++        {
++            RenderedHostRolled = true;
++            break;
++        }
++    }
+     CurrentRenderer->RenderFrame(gpu);
+ }
+ 
+diff --git a/src/GPU3D.h b/src/GPU3D.h
+index c13ae06..2463e59 100644
+--- a/src/GPU3D.h
++++ b/src/GPU3D.h
+@@ -22,6 +22,7 @@
+ 
+ #include <array>
+ #include <memory>
++#include <vector>
+ 
+ #include "Savestate.h"
+ #include "FIFO.h"
+@@ -52,6 +53,18 @@ struct Vertex
+     void DoSavestate(Savestate* file) noexcept;
+ };
+ 
++// Host only: a polygon of the frame flushed last as a title plugin sees it
++// (what a frame is made of and where; see GetHostFramePolygons).
++struct HostFramePolygon
++{
++    u32 TexParam, TexPalette, Attr;
++    u32 NumVertices;      // after clipping, up to 10
++    bool Translucent;
++    bool Hidden;          // left out by SetHostHiddenPolygons
++    s32 X[10], Y[10];     // screen position, 16.4 fixed, in the frame's raster
++    s32 U[10], V[10];     // texture coordinates, 1/16 texel
++};
++
+ struct Polygon
+ {
+     Vertex* Vertices[10];
+@@ -70,6 +83,11 @@ struct Polygon
+     bool FacingView;
+     bool Translucent;
+     bool PerspectiveProjection = false;
++    // Host only (never saved): submitted while the host view roll was on.
++    bool HostRolled = false;
++    // Host only (never saved): hidden, but its depth kept (rendered first,
++    // depth without colour), so what it covered stays covered.
++    bool HostDepthOnly = false;
+ 
+     bool IsShadowMask;
+     bool IsShadow;
+@@ -119,6 +137,51 @@ public:
+     [[nodiscard]] u32 GetRenderWidth() const noexcept { return RenderWidth; }
+     void SetGuestWideProjection(bool enable) noexcept;
+     [[nodiscard]] bool GetGuestWideProjection() const noexcept { return GuestWideProjection; }
++    // Host-only view roll (title presentation layers): turn clip space by
++    // `quarters` quarter turns and spread the viewport across the whole
++    // RenderWidth band with square pixels, the turned view filling the
++    // viewport's height. 0 = off.
++    void SetHostViewRoll(int quarters) noexcept { HostViewRoll = quarters & 3; }
++    [[nodiscard]] int GetHostViewRoll() const noexcept { return HostViewRoll; }
++    // Host only: while set, vertices are submitted unrolled although a roll
++    // stays requested (a pass the title reads back or shows elsewhere).
++    void SetHostViewRollSkip(bool skip) noexcept { HostViewRollSkip = skip; }
++    [[nodiscard]] bool GetHostViewRollSkip() const noexcept { return HostViewRollSkip; }
++    // Host only: polygons whose TEXIMAGE_PARAM matches one of `count`
++    // {mask, value} pairs ((param & mask) == value) are left out of the
++    // frames latched while set, and with `clear_transparent` the clear
++    // colour renders with alpha 0; with `keep_depth` the opaque ones stay
++    // in the frame as depth alone, drawn before the other opaque polygons,
++    // so whatever they covered stays hidden. For a title plugin that draws a frame's
++    // parts itself (a character without the backdrop the game draws behind
++    // it, a picture with the 3D in front of it); what the guest displays and
++    // captures changes too.
++    [[nodiscard]] const std::vector<u32>& GetHostFrameTextures() const noexcept
++    {
++        return HostFrameTextures;
++    }
++    // Host only: every polygon the guest submitted for the frame flushed
++    // last (hidden ones included), with its clipped vertices' positions and
++    // texture coordinates: a title plugin that draws a frame's parts itself
++    // places them where the frame has them.
++    [[nodiscard]] const std::vector<HostFramePolygon>& GetHostFramePolygons() const noexcept
++    {
++        return HostFramePolygons;
++    }
++    void SetHostHiddenPolygons(const u32* mask_value, u32 count, bool clear_transparent,
++                               bool keep_depth = false)
++    {
++        HostHiddenPolygons.assign(mask_value, mask_value + 2 * count);
++        HostClearTransparent = clear_transparent;
++        HostHiddenKeepDepth = keep_depth;
++    }
++    // Whether the last frame rendered (VCount 215) has polygons submitted
++    // under the view roll: a title that shares the 3D engine between passes
++    // rolls only some of them, and the host keeps showing the last one.
++    [[nodiscard]] bool LastRenderHostRolled() const noexcept { return RenderedHostRolled; }
++    // Host only: counts frames rendered (VCount 215), to tell a new image
++    // from the same one read again.
++    [[nodiscard]] u64 GetRenderSerial() const noexcept { return RenderSerial; }
+     [[nodiscard]] bool RenderFrameHasPerspectiveProjection() const noexcept;
+     u32* GetLine(int line) noexcept;
+     const u32* GetAttrLine(int line) noexcept;
+@@ -216,6 +279,26 @@ private:
+     // already spans RenderWidth, so the host must not rescale clip X on top of
+     // it, and every viewport (full or partial) maps linearly across the band.
+     bool GuestWideProjection = false;
++    // See SetHostViewRoll. Applies to any non-empty viewport with RenderWidth
++    // above 256, where it replaces the full-viewport clip X widening.
++    int HostViewRoll = 0;
++    bool HostViewRollSkip = false;
++    std::vector<u32> HostHiddenPolygons;  // {mask, value} pairs
++    // Host only: {TexParam, TexPalette} of each polygon the guest submitted
++    // for the frame flushed last, hidden ones included (title plugins
++    // identify what a frame shows).
++    std::vector<u32> HostFrameTextures;
++    std::vector<HostFramePolygon> HostFramePolygons;
++    bool HostClearTransparent = false;
++    bool HostHiddenKeepDepth = false;
++    bool RenderEmptyHostRolled = false;  // swapped in empty under the roll
++    bool RenderedHostRolled = false;
++    u64 RenderSerial = 0;
++    [[nodiscard]] bool HostViewRollActive() const noexcept
++    {
++        return HostViewRoll != 0 && !HostViewRollSkip && RenderWidth > 256 &&
++               Viewport[4] != 0 && Viewport[5] != 0;
++    }
+ 
+ public:
+     FIFO<CmdFIFOEntry, 256> CmdFIFO {};
+diff --git a/src/GPU3D_Soft.cpp b/src/GPU3D_Soft.cpp
+index c90b6c5..776cf1e 100644
+--- a/src/GPU3D_Soft.cpp
++++ b/src/GPU3D_Soft.cpp
+@@ -1194,10 +1194,13 @@ void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s3
+             }
+ 
+             DepthBuffer[pixeladdr] = z;
+-            ColorBuffer[pixeladdr] = color;
+-            AttrBuffer[pixeladdr] = attr;
++            if (!polygon->HostDepthOnly)  // host only: depth without colour
++            {
++                ColorBuffer[pixeladdr] = color;
++                AttrBuffer[pixeladdr] = attr;
++            }
+         }
+-        else
++        else if (!polygon->HostDepthOnly)
+         {
+             if (!(polygon->Attr & (1<<11))) z = -1;
+             PlotTranslucentPixel(gpu.GPU3D, pixeladdr, color, z, polyattr, polygon->IsShadow);
+@@ -1283,10 +1286,13 @@ void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s3
+             }
+ 
+             DepthBuffer[pixeladdr] = z;
+-            ColorBuffer[pixeladdr] = color;
+-            AttrBuffer[pixeladdr] = attr;
++            if (!polygon->HostDepthOnly)  // host only: depth without colour
++            {
++                ColorBuffer[pixeladdr] = color;
++                AttrBuffer[pixeladdr] = attr;
++            }
+         }
+-        else
++        else if (!polygon->HostDepthOnly)
+         {
+             if (!(polygon->Attr & (1<<11))) z = -1;
+             PlotTranslucentPixel(gpu.GPU3D, pixeladdr, color, z, polyattr, polygon->IsShadow);
+@@ -1382,10 +1388,13 @@ void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s3
+             }
+ 
+             DepthBuffer[pixeladdr] = z;
+-            ColorBuffer[pixeladdr] = color;
+-            AttrBuffer[pixeladdr] = attr;
++            if (!polygon->HostDepthOnly)  // host only: depth without colour
++            {
++                ColorBuffer[pixeladdr] = color;
++                AttrBuffer[pixeladdr] = attr;
++            }
+         }
+-        else
++        else if (!polygon->HostDepthOnly)
+         {
+             if (!(polygon->Attr & (1<<11))) z = -1;
+             PlotTranslucentPixel(gpu.GPU3D, pixeladdr, color, z, polyattr, polygon->IsShadow);

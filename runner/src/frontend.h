@@ -3,28 +3,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "cartridge_config.h"
-#include "perf_governor.h"
+#include "../../launcher/nds_input_bindings.h"
+#include "screen_layout.h"
+#include "nds_capture.h"
 
 // Run the native, human-facing firmware preview. The emulation remains on the
 // same scheduler/device path used by the deterministic debug verifier; SDL is
 // only the host presentation and input/audio transport.
-enum class NdsScreenLayout : uint8_t {
-    Stacked,
-    Separate,
-    // Console held sideways like a book (see book_layout.h): one window, each
-    // screen turned a quarter turn, side by side. Book is right-handed
-    // (touchscreen on the right), BookLeftHanded its mirror.
-    Book,
-    BookLeftHanded,
-};
-
-inline bool nds_screen_layout_is_book(NdsScreenLayout layout) {
-    return layout == NdsScreenLayout::Book ||
-           layout == NdsScreenLayout::BookLeftHanded;
-}
-
 enum class NdsFullscreenMode : uint8_t {
     Off,
     Borderless,
@@ -50,6 +38,7 @@ enum class NdsStartupMode : uint8_t {
 enum class NdsBootMode : uint8_t {
     Lle,
     Direct,
+    Firmware,
 };
 
 // "Frame interpolation (experimental)". Presentation-only: Blend presents one
@@ -203,8 +192,26 @@ struct NdsFrontendOptions {
     // Optional exact cartridge identity from [game]. When present, every
     // title-owned setting in this config is rejected for any other ROM.
     std::string expected_rom_sha1;
+    std::string title_id;
     NdsScreenLayout screen_layout = NdsScreenLayout::Stacked;
+    // Leave black space for the hinge between the stacked screens.
+    bool screen_gap = false;
+    int screen_gap_size = kNdsScreenGapDefault;
+    int gap_lines() const {
+        return screen_gap && screen_layout == NdsScreenLayout::Stacked ? nds_screen_gap_size(screen_gap_size) : 0;
+    }
+    NdsPipCorner pip_corner = NdsPipCorner::BottomRight;
+    NdsPipMainScreen pip_main_screen = NdsPipMainScreen::Top;
+    bool pip_allow_swap = true;
     NdsFullscreenMode fullscreen = NdsFullscreenMode::Off;
+    // Keep SDL/events/debug/presentation live without retiring guest work.
+    bool start_paused = false;
+    // Zero preserves the standalone runner's historical 2x sizing. Title
+    // launchers can request 1..8x with display-DPI-aware desktop fitting.
+    uint8_t window_scale = 0;
+    NdsButtonBindings keyboard_bindings = kNdsDefaultKeys;
+    NdsButtonBindings gamepad_bindings = kNdsDefaultPad;
+    bool custom_gamepad_bindings = false;
     NdsStartupMode startup_mode = NdsStartupMode::Preserve;
     NdsBootMode boot_mode = NdsBootMode::Lle;
     // Opt-in synthesized firmware image (no firmware dump). Forces direct
@@ -248,9 +255,18 @@ struct NdsFrontendOptions {
     // remains title-owned because arbitrary 2D backgrounds are not safe to
     // split or reposition.
     bool adaptive_hud_anchor = false;
+    // Extend audited decorative BG seams; OBJ text/instruments stay unscaled.
+    bool adaptive_hud_gap_fill = false;
     // Width of the authored center HUD band that stays centered. Pixels on
     // either side are anchored to the corresponding wide edge.
     uint16_t adaptive_hud_center_width = 64;
+    // Optional gap-fill source (gpu2d_window.h NdsGpu2dHudGap): one native
+    // column per side inside the outer anchored band, flat-stretched across
+    // that gap (-1 = stretch the two seam-adjacent columns), and per BG0..BG3
+    // the horizontal scroll the column is sampled at (-1 = live HOFS) so HUD
+    // sway cannot change the invented filler.
+    int16_t adaptive_hud_gap_source[2] = {-1, -1};
+    int16_t adaptive_hud_gap_scroll_x[4] = {-1, -1, -1, -1};
     // Keep adaptive-capable output at the requested host width while centering
     // the native composite. Intended for titles with unaudited widened 3D
     // projection/culling edge cases.
@@ -264,12 +280,14 @@ struct NdsFrontendOptions {
     // contain menu/cinematic projection edge cases without disabling adaptive
     // wide gameplay.
     uint32_t adaptive_center_max_polygons = 0;
-    // Host presentation quality. These are deliberately post-composition:
-    // they never alter guest-visible DS rasterization or framebuffer bytes.
+    // Host presentation quality; neither changes guest-visible framebuffer
+    // bytes. Accelerated HD anti-aliasing resolves real 3D subpixel samples
+    // while holding the native 2D/HUD coordinate fixed. Other presentation
+    // paths retain the reconstruction filter.
     uint8_t supersampling = 1;  // 1x..4x presentation reconstruction
-    uint8_t antialiasing = 0;   // 0/2/4/8 sample-quality preset
-    // Internal-resolution (HD) 3D scaling, 1x..8x. Unlike the two knobs
-    // above this one is pre-composition: it raises the 3D engine's sample
+    uint8_t antialiasing = 0;   // 0/2/4/8 samples per output pixel
+    // Internal-resolution (HD) 3D scaling, 1x..12x. This is pre-composition:
+    // it raises the 3D engine's sample
     // density. It still alters no guest-visible bytes, because every
     // faithful consumer reads the native surface the same render pass
     // point-samples out of the scaled raster. Requires the accelerated
@@ -338,7 +356,6 @@ struct NdsFrontendOptions {
     NdsCartridgeSaveConfig cartridge_save{};
     NdsNetworkOptions network{};
     NdsLocalWirelessOptions local_wireless{};
-    NdsPerfGovernorMode perf_governor_mode = NdsPerfGovernorMode::Auto;
     // Populated only after the cartridge identity is verified. This directory
     // is already per-ROM; input events never supply arbitrary filenames.
     std::string savestate_directory;
@@ -356,6 +373,8 @@ struct NdsFrontendOptions {
     // Runtime menu heading: the cartridge's own banner title
     // (nds_rom_banner_title), empty when no cartridge is inserted.
     std::string game_title;
+    // Headless presented-frame capture (--capture-out ...); see nds_capture.h.
+    NdsCaptureOptions capture{};
 };
 
 // Parse [display] settings from a game TOML. Missing [display] is valid.
@@ -363,6 +382,14 @@ struct NdsFrontendOptions {
 bool nds_load_frontend_config(const std::string& path,
                               NdsFrontendOptions* options,
                               std::string* error);
+// Runtime menu preferences share the title's existing settings file. Only
+// the named frontend keys are changed; unrelated title choices are retained.
+bool nds_save_runtime_settings(const NdsFrontendOptions& options,
+                                bool mouse_changed, bool gap_changed = false);
+// The value of one key of that file, empty if there is none.
+std::string nds_runtime_setting(const std::string& path, const std::string& key);
+// A whole number of lines, brought into the range of 1 to 192.
+bool nds_parse_screen_gap_size(const std::string& value, int* out);
 bool nds_parse_screen_layout(const std::string& value,
                              NdsScreenLayout* out);
 // The runtime menu saves the player's layout choice as `screen_layout=` in
@@ -433,6 +460,11 @@ bool nds_parse_network_backend(const std::string& value, std::string* out);
 bool nds_parse_local_wireless_base_port(const std::string& value,
                                         uint16_t* out);
 const char* nds_screen_layout_name(NdsScreenLayout value);
+bool nds_parse_pip_corner(const std::string&, NdsPipCorner*);
+bool nds_parse_pip_main_screen(const std::string&, NdsPipMainScreen*);
+const char* nds_pip_corner_name(NdsPipCorner);
+const char* nds_pip_main_screen_name(NdsPipMainScreen);
+bool nds_pip_swap_allowed(const NdsFrontendOptions&);
 const char* nds_fullscreen_mode_name(NdsFullscreenMode value);
 const char* nds_startup_mode_name(NdsStartupMode value);
 const char* nds_boot_mode_name(NdsBootMode value);
@@ -445,6 +477,13 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& options);
 // scenario harnesses use this instead of TerminateProcess so runtime teardown
 // (including compiler profile-data flushing) completes normally.
 bool nds_frontend_request_exit();
+// Read the last rendered menu composite at a frontend-thread debug safe point.
+// No window capture or extra per-frame copy; unavailable when the menu is shut.
+bool nds_frontend_read_runtime_menu(std::vector<uint32_t>& pixels,
+                                    unsigned* width, unsigned* height);
+// Frontend-owner safe-point control. Unavailable without a live SDL frontend.
+bool nds_frontend_set_paused(bool paused);
+bool nds_frontend_paused();
 
 // Live frontend counters for the play-mode debug surface (`frontend_stats`).
 // Cumulative since frontend start; a client samples twice and derives fps /
@@ -470,17 +509,41 @@ struct NdsFrontendLiveStats {
     // requested and active, which makes it a direct harness assertion.
     uint64_t real_presents;
     uint64_t synthetic_presents;
-    uint8_t perf_governor_stage;
-    uint32_t perf_governor_over_frames;
-    uint32_t perf_governor_under_frames;
-    // Stage 2 is being held because this machine flapped out of it (see
-    // NdsPerfGovernorConfig::flap_engage_limit).
-    uint8_t perf_governor_held;
-    // Terminal: a stage could not be applied, so the governor stopped.
-    uint8_t perf_governor_apply_failed;
-    uint64_t perf_governor_transitions;
+    // Optional CPU/main handoff. Prefix overlap is the wall intersection with
+    // presentation BEFORE the first blocking GL request, not measured CPU time.
+    // Worker cycle totals are their own thread domain; process CPU is primary.
+    uint8_t cpu_render_handoff;
+    uint64_t cpu_frames_produced;
+    uint64_t presented_job;
+    uint64_t presented_system_timestamp;
+    uint64_t cpu_worker_cycles;
+    uint64_t cpu_main_requests;
+    uint64_t cpu_overlap_ticks;
+    uint64_t cpu_overlap_frames;
+    uint64_t cpu_prefix_cycles;
 };
 void nds_frontend_live_stats(NdsFrontendLiveStats* out);
+
+// Presentation-only timing, explicitly armed/reset by the diagnostic command.
+// Reuses existing frontend clocks; never installs a guest instruction hook.
+struct NdsFrontendPacingStats {
+    bool armed;
+    uint64_t frequency;
+    uint64_t samples;
+    uint64_t max_interval_ticks;
+    uint64_t max_emu_ticks;
+    uint64_t max_present_ticks;
+    uint64_t work_over_budget;
+    // <=17, <=20, <=25, <=33.334, <=50, >50 milliseconds.
+    uint64_t interval_buckets[6];
+    // 250-us bins [i*250,(i+1)*250), final bin >=64ms. These use
+    // existing clocks and are only collected while the diagnostic is armed.
+    uint64_t work_histogram[257];
+    uint64_t interval_histogram[257];
+    uint64_t work_samples;
+    uint64_t work_at_most_13300us;
+};
+void nds_frontend_pacing_stats(NdsFrontendPacingStats* out, bool reset);
 
 // SDL-event injection and counters for play-mode TCP validation. These
 // commands intentionally enter through the frontend's normal event path, so
@@ -518,6 +581,11 @@ struct NdsFrontendInputDebugState {
     uint32_t bottom_window_id;
     int bottom_content_left;
     int separate;
+    int pip;
+    NdsScreenRect bottom_touch;
+    // Canvas of the window that owns the touch screen (frontend presentation
+    // geometry), so synthesized touches invert the same layout as the mouse.
+    int bottom_canvas_width, bottom_canvas_height, bottom_canvas_integer;
 };
 
 // `shift` sets the Shift modifier on the synthesized event. The savestate
@@ -586,3 +654,8 @@ uint64_t nds_frontend_frame_digest_count();
 // Returns the number copied; 0 when the window has already been evicted.
 uint32_t nds_frontend_frame_digests(uint64_t from, uint32_t max,
                                     NdsFrontendFrameDigest* out);
+
+// Offline review aliases for the existing frontend pause safe point.
+bool nds_frontend_owner_review_enabled();
+bool nds_frontend_owner_review_paused();
+void nds_frontend_owner_review_pause(bool paused);

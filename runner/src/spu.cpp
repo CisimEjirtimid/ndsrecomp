@@ -1,4 +1,5 @@
 #include "spu.h"
+#include "headroom.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,8 @@
 #include "emu_profile.h"
 
 namespace {
+bool g_mixing = false;
+uint64_t g_sample_timestamp = 0;
 
 constexpr int8_t kAdpcmIndex[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
 constexpr uint16_t kAdpcmStep[89] = {
@@ -254,7 +257,7 @@ struct Capture {
         for (uint32_t i = 0; i < 4 && fifo_level >= 4; ++i) {
             uint32_t value = 0;
             std::memcpy(&value, &fifo[fifo_read], 4);
-            bus_device_write32(7, dst + write_offset, value);
+            bus_device_write32(7, dst + write_offset, value, g_sample_timestamp);
             fifo_read = (fifo_read + 4) & 0xFu;
             fifo_level -= 4;
             write_offset += 4;
@@ -262,8 +265,14 @@ struct Capture {
         }
     }
     template<typename T> void write_value(T value) {
-        std::memcpy(&fifo[fifo_write], &value, sizeof(T));
-        fifo_write = (fifo_write + sizeof(T)) & 0xFu;
+        // The guest can switch an active capture from 8 to 16 bit on an odd
+        // cursor, so a sample may straddle the end of the FIFO.
+        uint8_t bytes[sizeof(T)];
+        std::memcpy(bytes, &value, sizeof(T));
+        for (uint8_t byte : bytes) {
+            fifo[fifo_write] = byte;
+            fifo_write = (fifo_write + 1u) & 0xFu;
+        }
         fifo_level += sizeof(T);
         if (fifo_level >= 16) flush();
     }
@@ -490,6 +499,7 @@ void nds_spu_reset() {
     g_cnt = 0; g_master_volume = 0; g_bias = 0; g_mix_count = 0;
     g_output.fill(0); g_output_read = g_output_write = g_output_count = 0;
     g_debug_output_produced = 0;
+    g_presentation_epoch.fetch_add(1u, std::memory_order_release);
 }
 
 void nds_spu_stop() {
@@ -515,9 +525,15 @@ void nds_tick_spu(uint64_t system_cycles) {
     // nothing: the SPU deadline is every 1024 system cycles, so at the ~64
     // cycle rendezvous grid the overwhelming majority of calls are no-ops.
     if (g_mix_count >= due) return;
+    NdsHeadroomScope headroom_scope(NDS_HEADROOM_SPU,due-g_mix_count);
     NdsEmuScope emu_region(NDS_EMU_SPU);
-    while (g_mix_count < due) { mix(); ++g_mix_count; }
+    struct MixingScope { MixingScope() { g_mixing=true; } ~MixingScope() { g_mixing=false; } } mixing_scope;
+    while (g_mix_count < due) {
+        g_sample_timestamp=(g_mix_count+1u)*1024u;
+        mix(); ++g_mix_count;
+    }
 }
+bool nds_spu_mixing() { return g_mixing; }
 
 uint32_t nds_spu_read_output(int16_t* stereo, uint32_t frames) {
     if (!stereo) return 0;
@@ -613,6 +629,12 @@ bool spu_savestate_validate(const NdsSpuSaveState& in, std::string* error) {
         return fail("savestate SPU global state is invalid");
     for (const NdsSpuChannelSaveState& channel : in.channel) {
         const uint32_t format = (channel.cnt >> 29) & 3u;
+        // A stopped or keyed-on channel still holds the previous note's stream
+        // cursors while the guest programs the next note; start() rebuilds
+        // them before they are read again. Only a streaming channel's cursors
+        // have to agree with its current registers.
+        const bool streaming =
+            (channel.cnt & 0x80000000u) != 0u && channel.key_on == 0u;
         if ((channel.cnt & ~0xFF7F837Fu) != 0u ||
             (channel.src & ~0x07FFFFFCu) != 0u ||
             channel.loop > 0x3FFFCu || (channel.loop & 3u) != 0u ||
@@ -621,23 +643,28 @@ bool spu_savestate_validate(const NdsSpuSaveState& in, std::string* error) {
             channel.pos < -3 || channel.adpcm_index < 0 ||
             channel.adpcm_index > 88 || channel.adpcm_loop_index < 0 ||
             channel.adpcm_loop_index > 88 || channel.fifo_read >= 32u ||
-            channel.fifo_write >= 32u || channel.fifo_level > 32u ||
+            channel.fifo_write >= 32u ||
+            (streaming && channel.fifo_level > 32u) ||
             ((channel.fifo_write + 32u - channel.fifo_read) & 0x1Fu) !=
                 (channel.fifo_level & 0x1Fu) ||
             (channel.source_offset & 3u) != 0u ||
-            channel.source_offset > channel.loop + channel.length)
+            (streaming &&
+             channel.source_offset > channel.loop + channel.length))
             return fail("savestate SPU channel state is invalid");
         if ((channel.fifo_write & 3u) != 0u ||
-            (format == 1u && (channel.fifo_read & 1u) != 0u) ||
-            (format == 2u && channel.pos < 8 && (channel.fifo_read & 3u) != 0u))
+            (streaming && format == 1u && (channel.fifo_read & 1u) != 0u) ||
+            (streaming && format == 2u && channel.pos < 8 &&
+             (channel.fifo_read & 3u) != 0u))
             return fail("savestate SPU channel FIFO cursor is invalid");
     }
     for (const NdsSpuCaptureSaveState& capture : in.capture) {
+        // A one-shot capture finishes with cnt &= 0x7F, which keeps bit 0 and
+        // its last stream state; start() rebuilds that state on re-enable.
+        const bool active = (capture.cnt & 0x80u) != 0u;
         if ((capture.cnt & ~0x8Fu) != 0u ||
-            (!(capture.cnt & 0x80u) && (capture.cnt & 1u)) ||
             (capture.dst & ~0x07FFFFFCu) != 0u ||
             capture.length > 0x3FFFCu || (capture.length & 3u) != 0u ||
-            capture.timer > 0xFFFFu || capture.pos < 0 ||
+            (active && capture.timer > 0xFFFFu) || capture.pos < 0 ||
             capture.fifo_read >= 16u || capture.fifo_write >= 16u ||
             capture.fifo_level > 16u ||
             ((capture.fifo_write + 16u - capture.fifo_read) & 0xFu) !=
@@ -658,8 +685,9 @@ bool spu_savestate_validate(const NdsSpuSaveState& in, std::string* error) {
             if (error) *error = detail;
             return false;
         }
-        if ((capture.fifo_read & 3u) != 0u ||
-            ((capture.cnt & 0x88u) == 0x80u && (capture.fifo_write & 1u) != 0u))
+        // Format changes may leave an odd write cursor; write_value wraps
+        // each byte, while flush always consumes aligned words.
+        if ((capture.fifo_read & 3u) != 0u)
             return fail("savestate SPU capture FIFO cursor is invalid");
     }
     return true;

@@ -1,3 +1,4 @@
+#include "../../src/display_limits.h"
 /*
     Copyright 2016-2024 melonDS team
 
@@ -45,6 +46,12 @@ public:
 
     void SetRenderSettings(int scale, bool highResolutionCoordinates);
     void SetRenderWidth(u32 width) override;
+
+    // Configure before compiling shaders. Both consumers share one geometry,
+    // texture and binning job. The optional callback packs native pixels once
+    // their exact scaled samples (and edge-marking neighbours) are ready,
+    // before the remaining enhanced-display samples are rasterised.
+    void SetNativeCaptureCallbacks(bool (*required)(), void (*ready)());
 
     void VCount144(GPU& gpu) override;
 
@@ -179,7 +186,7 @@ private:
         u32 Attr;
 
         float TextureLayer;
-        // Host texture filtering (0020): TEXIMAGE_PARAM's repeat and flip
+        // Host texture filtering (0028): TEXIMAGE_PARAM's repeat and flip
         // bits (bits 0-3: S, T repeat, S, T flip) and bit 4 set for the
         // formats with graded alpha (A3I5, A5I3).
         u32 TexFlags;
@@ -198,7 +205,7 @@ private:
 
     static constexpr int UniformIdxCurVariant = 0;
     static constexpr int UniformIdxTextureSize = 1;
-    static constexpr int UniformIdxTextureFiltering = 2;
+    static constexpr int UniformIdxTextureFiltering = 4;  // 2 and 3: the capture shaders'
 
     static constexpr int MaxFullscreenLayers = 16;
 
@@ -206,14 +213,9 @@ private:
     {
         u32 VariantWorkCount[MaxVariants*4];
         u32 SortedWorkOffset[MaxVariants];
+        u32 VariantWorkItems[MaxVariants];
 
         u32 SortWorkWorkCount[4];
-
-        // ndsrecomp: the rasterise pass's indirect dispatch for each
-        // variant, (1, rows, row length, work tiles): a variant's work
-        // tiles laid out in rows of VariantDispatchRow, so that their
-        // number is not bound by the work group count of one dimension.
-        u32 VariantDispatch[MaxVariants*4];
     };
 
     static const int MaxYSpanSetups = 6144*2;
@@ -245,7 +247,7 @@ private:
     GLuint LowResFramebuffer;
     GLuint PixelBuffer;
 
-    u32 FramebufferCPU[448*192];
+    u32 FramebufferCPU[kNdsMaxAdaptiveWidth*192];
 
     int ScreenWidth, ScreenHeight;
     int RenderWidth = 256;
@@ -257,6 +259,9 @@ private:
     GLCompositor CurGLCompositor;
 
     int ShaderStepIdx = 0;
+
+    bool (*NativeCaptureRequired)() = nullptr;
+    void (*NativeCaptureReady)() = nullptr;
 
     void DeleteShaders();
 

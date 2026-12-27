@@ -1,6 +1,7 @@
 // host_profile.cpp -- see host_profile.h.
 
 #include "host_profile.h"
+#include "observation_policy.h"
 
 #include "host_unwind_x64.h"
 
@@ -16,7 +17,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(_WIN32) && defined(__x86_64__)
+#if defined(_WIN32) && defined(__x86_64__) && NDS_DIAGNOSTIC_RINGS
 #define NDS_HOSTPROF_SUPPORTED 1
 #include <windows.h>
 #include <tlhelp32.h>
@@ -25,6 +26,8 @@
 #endif
 
 namespace {
+
+std::atomic<NdsHostProfGuestCapture> g_guest_capture{nullptr};
 
 std::string json_escape_str(const std::string& s) {
     std::string out;
@@ -52,6 +55,10 @@ std::string json_escape_str(const std::string& s) {
 }
 
 }  // namespace
+
+void nds_hostprof_set_guest_capture(NdsHostProfGuestCapture capture) {
+    g_guest_capture.store(capture, std::memory_order_release);
+}
 
 #if !NDS_HOSTPROF_SUPPORTED
 
@@ -276,7 +283,7 @@ void load_config() {
 
     // Default ON. The whole value of this subsystem is that the answer already
     // exists when the question is asked, which an opt-in flag destroys.
-    bool on = true;
+    bool on = !kNdsLeanDiagnostics;
     if (const char* v = std::getenv("NDS_HOSTPROF")) {
         if (!parse_on_off(v, &on)) on = true;
     }
@@ -612,6 +619,10 @@ void sample_target(Target& t) {
             // from a shallow stack.
             stack_rejected = true;
         }
+    }
+    if (got && t.role == NDS_HOSTPROF_ROLE_EMU) {
+        if (auto capture = g_guest_capture.load(std::memory_order_acquire))
+            capture(t0);
     }
     ResumeThread(t.handle);
     const uint64_t t1 = qpc();

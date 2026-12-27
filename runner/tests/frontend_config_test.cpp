@@ -26,6 +26,25 @@ bool set_fullscreen_environment(const char* value) {
 }  // namespace
 
 int main() {
+    NdsScreenLayout pip{};NdsPipCorner corner{};NdsPipMainScreen main_screen{};
+    if (!require(nds_parse_screen_layout("picture-in-picture",&pip) && pip==NdsScreenLayout::PictureInPicture) ||
+        !require(nds_parse_pip_corner("bottom-right",&corner) && corner==NdsPipCorner::BottomRight) ||
+        !require(!nds_parse_pip_corner("middle",&corner)) ||
+        !require(nds_parse_pip_main_screen("bottom",&main_screen) && main_screen==NdsPipMainScreen::Bottom))return 130;
+    NdsFrontendOptions capabilities;
+    if(!require(nds_pip_swap_allowed(capabilities)))return 131;
+    for(const char* rom:{"691e00d9a5dd80b04f80cc7559503e8b06848785","90164d1ac127ee5f9815ea4ae7de798c7b5fc629"}) {
+        capabilities.savestate_rom_sha1=rom;
+        if(!require(!nds_pip_swap_allowed(capabilities)))return 132;
+    }
+    capabilities.savestate_rom_sha1.clear();capabilities.pip_allow_swap=false;
+    if(!require(!nds_pip_swap_allowed(capabilities)))return 133;
+    uint8_t high_internal = 1;
+    if (!require(nds_parse_internal_resolution("12", &high_internal)) ||
+        !require(high_internal == 12) ||
+        !require(!nds_parse_internal_resolution("13", &high_internal)) ||
+        !require(!nds_parse_internal_resolution("0", &high_internal)))
+        return 129;
     NdsScreenLayout layout = NdsScreenLayout::Stacked;
     if (!require(nds_parse_screen_layout("separate", &layout)) ||
         !require(layout == NdsScreenLayout::Separate) ||
@@ -224,16 +243,23 @@ int main() {
                 "startup_mode = \"automatic\"\n"
                 "[display]\n"
                 "screen_layout = \"separate\"\n"
+                "screen_gap = true\n"
+                "pip_corner = \"top-left\"\n"
+                "pip_main_screen = \"bottom\"\n"
+                "pip_allow_swap = false\n"
                 "fullscreen = \"borderless\"\n"
                 "adaptive_widescreen = \"top\"\n"
                 "adaptive_capability = \"top\"\n"
                 "adaptive_width = 448\n"
                 "adaptive_skybox_fill = true\n"
                 "adaptive_hud_anchor = true\n"
+                "adaptive_hud_gap_fill = true\n"
                 "adaptive_center_native = true\n"
                 "adaptive_guest_culling = true\n"
                 "adaptive_center_max_polygons = 64\n"
                 "adaptive_hud_center_width = 128\n"
+                "adaptive_hud_gap_source = [62, 193]\n"
+                "adaptive_hud_gap_scroll_x = [-1, 0, 128, 128]\n"
                 "supersampling = 3\n"
                 "antialiasing = 4\n"
                 "texture_sampling = \"filtered\"\n"
@@ -265,6 +291,9 @@ int main() {
         !require(options.expected_rom_sha1 ==
                  "90164d1ac127ee5f9815ea4ae7de798c7b5fc629") ||
         !require(options.screen_layout == NdsScreenLayout::Separate) ||
+        // Only stacked screens have a gap, and only when it is asked for.
+        !require(options.screen_gap && options.gap_lines() == 0) ||
+        !require(options.pip_corner==NdsPipCorner::TopLeft && options.pip_main_screen==NdsPipMainScreen::Bottom && !options.pip_allow_swap) ||
         !require(options.fullscreen == NdsFullscreenMode::Borderless) ||
         !require(options.startup_mode == NdsStartupMode::Automatic) ||
         !require(options.adaptive_screens == NDS_ADAPTIVE_TOP) ||
@@ -273,10 +302,17 @@ int main() {
         !require(options.adaptive_max_width[1] == 256) ||
         !require(options.adaptive_skybox_fill) ||
         !require(options.adaptive_hud_anchor) ||
+        !require(options.adaptive_hud_gap_fill) ||
         !require(options.adaptive_center_native) ||
         !require(options.adaptive_guest_culling) ||
         !require(options.adaptive_center_max_polygons == 64) ||
         !require(options.adaptive_hud_center_width == 128) ||
+        !require(options.adaptive_hud_gap_source[0] == 62 &&
+                 options.adaptive_hud_gap_source[1] == 193) ||
+        !require(options.adaptive_hud_gap_scroll_x[0] == -1 &&
+                 options.adaptive_hud_gap_scroll_x[1] == 0 &&
+                 options.adaptive_hud_gap_scroll_x[2] == 128 &&
+                 options.adaptive_hud_gap_scroll_x[3] == 128) ||
         !require(options.supersampling == 3) ||
         !require(options.antialiasing == 4) ||
         !require(options.texture_sampling == 1) ||
@@ -430,6 +466,9 @@ int main() {
         return 26;
     {
         uint16_t width = 0;
+        if (!require(nds_parse_widescreen_width("342", &width) &&
+                     width == 342))
+            return 34;
         if (!require(nds_parse_widescreen_width("448", &width) &&
                      width == 448))
             return 27;
@@ -437,7 +476,7 @@ int main() {
             return 28;
         if (!require(!nds_parse_widescreen_width("449", &width)))
             return 29;
-        if (!require(!nds_parse_widescreen_width("342", &width)))
+        if (!require(!nds_parse_widescreen_width("341", &width)))
             return 30;
     }
 
@@ -450,6 +489,56 @@ int main() {
     if (!require(
             !nds_load_frontend_config(path.string(), &options, &error)))
         return 12;
+    // Gap-fill source declarations: defaults when absent, and every malformed
+    // or inconsistent declaration is rejected rather than silently ignored.
+    {
+        std::ofstream file(path);
+        file << "[display]\n"
+                "adaptive_hud_anchor = true\n"
+                "adaptive_hud_gap_fill = true\n";
+    }
+    options = {};
+    if (!require(nds_load_frontend_config(path.string(), &options, &error)) ||
+        !require(options.adaptive_hud_gap_source[0] == -1 &&
+                 options.adaptive_hud_gap_source[1] == -1) ||
+        !require(options.adaptive_hud_gap_scroll_x[1] == -1))
+        return 35;
+    const char* const bad_gap[] = {
+        // Source inside the centered band (default width 64: bands end at 96).
+        "adaptive_hud_anchor = true\nadaptive_hud_gap_fill = true\n"
+        "adaptive_hud_gap_source = [96, 193]\n",
+        "adaptive_hud_anchor = true\nadaptive_hud_gap_fill = true\n"
+        "adaptive_hud_center_width = 128\nadaptive_hud_gap_source = [62, 191]\n",
+        // Wrong arity / type / range.
+        "adaptive_hud_anchor = true\nadaptive_hud_gap_fill = true\n"
+        "adaptive_hud_gap_source = [10]\n",
+        "adaptive_hud_anchor = true\nadaptive_hud_gap_fill = true\n"
+        "adaptive_hud_gap_source = [10, \"x\"]\n",
+        "adaptive_hud_anchor = true\nadaptive_hud_gap_fill = true\n"
+        "adaptive_hud_gap_source = [10, 256]\n",
+        // Requires anchoring and gap fill.
+        "adaptive_hud_anchor = true\nadaptive_hud_gap_source = [10, 250]\n",
+        "adaptive_hud_gap_fill = true\nadaptive_hud_gap_source = [10, 250]\n",
+        // Reference scroll needs a source and four values in -1..511.
+        "adaptive_hud_anchor = true\nadaptive_hud_gap_fill = true\n"
+        "adaptive_hud_gap_scroll_x = [-1, 0, 128, 128]\n",
+        "adaptive_hud_anchor = true\nadaptive_hud_gap_fill = true\n"
+        "adaptive_hud_gap_source = [10, 250]\nadaptive_hud_gap_scroll_x = [0, 128, 128]\n",
+        "adaptive_hud_anchor = true\nadaptive_hud_gap_fill = true\n"
+        "adaptive_hud_gap_source = [10, 250]\nadaptive_hud_gap_scroll_x = [0, 0, 512, 0]\n",
+    };
+    for (const char* body : bad_gap) {
+        {
+            std::ofstream file(path);
+            file << "[display]\n" << body;
+        }
+        options = {};
+        error.clear();
+        if (!require(!nds_load_frontend_config(path.string(), &options,
+                                               &error)) ||
+            !require(error.find("adaptive_hud_gap") != std::string::npos))
+            return 36;
+    }
     {
         std::ofstream file(path);
         file << "[display]\n"
@@ -498,6 +587,90 @@ int main() {
     if (!require(
             !nds_load_frontend_config(path.string(), &options, &error)))
         return 16;
+    // Automatic Quality is retired. A launcher configuration written by an
+    // older build may still name it, in any value form; it must neither be
+    // rejected nor change the player's selected quality.
+    for (const char* legacy : {"automatic_quality = false\n",
+                               "automatic_quality = true\n",
+                               "automatic_quality = \"off\"\n"}) {
+        {
+            std::ofstream file(path);
+            file << "[display]\n" << legacy
+                 << "internal_resolution = 4\n"
+                    "supersampling = 3\n";
+        }
+        options = {};
+        if (!require(nds_load_frontend_config(path.string(), &options, &error)) ||
+            !require(options.internal_resolution == 4 && options.supersampling == 3))
+            return 150;
+    }
+    {
+        std::ofstream file(path);
+        file << "settings_version=12\nautomatic_quality=true\n"
+                "widescreen_mode=off\ninternal_resolution=4\n"
+                "supersampling=3\nrom_path=keep-this.nds\n"
+                "mouse_sensitivity=25\n";
+    }
+    options.runtime_settings_path = path.string();
+    options.relative_mouse_sensitivity = 137;
+    // Nothing changed: the launcher-owned file is left byte-for-byte alone.
+    if (!require(nds_save_runtime_settings(options, false))) return 153;
+    {
+        std::ifstream file(path);
+        const std::string saved((std::istreambuf_iterator<char>(file)), {});
+        if (!require(saved.find("mouse_sensitivity=25") != std::string::npos) ||
+            !require(saved.find("automatic_quality=true") != std::string::npos))
+            return 154;
+    }
+    // A real change rewrites only its own key, keeps unrelated title choices
+    // and drops the retired automatic_quality key.
+    if (!require(nds_save_runtime_settings(options, true))) return 155;
+    {
+        std::ifstream file(path);
+        const std::string saved((std::istreambuf_iterator<char>(file)), {});
+        for (const auto* preserved : {"settings_version=12", "widescreen_mode=off",
+                                      "internal_resolution=4", "supersampling=3",
+                                      "rom_path=keep-this.nds", "mouse_sensitivity=137"})
+            if (!require(saved.find(preserved) != std::string::npos)) return 156;
+        if (!require(saved.find("automatic_quality") == std::string::npos))
+            return 157;
+    }
+    NdsFrontendOptions stacked;
+    // Off, on at the first size, on at another, then outside both ends.
+    if (!require(!stacked.screen_gap && stacked.screen_gap_size == 32 && stacked.gap_lines() == 0)) return 158;
+    stacked.screen_gap = true;
+    if (!require(stacked.gap_lines() == 32)) return 158;
+    for (const auto& [word, lines] : {std::pair{"64", 64}, {"1", 1}, {"192", 192}, {"0", 1}, {"-5", 1},
+                                      {"193", 192}, {"99999999999999999999", 192}}) {
+        if (!require(nds_parse_screen_gap_size(word, &stacked.screen_gap_size)) ||
+            !require(stacked.gap_lines() == lines))
+            return 158;
+    }
+    for (const char* word : {"", "wide", "32x", " "})
+        if (!require(!nds_parse_screen_gap_size(word, &stacked.screen_gap_size))) return 158;
+    stacked.screen_gap = false;
+    if (!require(stacked.gap_lines() == 0 && stacked.screen_gap_size == 192)) return 158;
+    // The menu saves both, and only those.
+    options.screen_gap = true;
+    options.screen_gap_size = 48;
+    options.relative_mouse_sensitivity = 99;
+    for (int twice = 0; twice < 2; ++twice)
+        if (!require(nds_save_runtime_settings(options, false, true)) ||
+            !require(nds_runtime_setting(path.string(), "screen_gap") == "true") ||
+            !require(nds_runtime_setting(path.string(), "screen_gap_size") == "48") ||
+            !require(nds_runtime_setting(path.string(), "mouse_sensitivity") == "137") ||
+            !require(nds_runtime_setting(path.string(), "missing").empty()))
+            return 158;
+    for (const auto& [text, lines] : {std::pair{"screen_gap = true", 32}, {"screen_gap_size = 64", 0},
+                                      {"screen_gap = true\nscreen_gap_size = 64", 64},
+                                      {"screen_gap = true\nscreen_gap_size = 500", 192},
+                                      {"screen_gap = \"wide\"", -1}, {"screen_gap_size = true", -1}}) {
+        std::ofstream(path, std::ios::trunc) << "[display]\n" << text << '\n';
+        NdsFrontendOptions loaded{};
+        if (!require(nds_load_frontend_config(path.string(), &loaded, &error) == (lines >= 0)) ||
+            !require(lines < 0 || loaded.gap_lines() == lines))
+            return 159;
+    }
     std::filesystem::remove(path);
     return 0;
 }

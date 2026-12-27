@@ -1,6 +1,7 @@
 // dispatch_timing.cpp -- see dispatch_timing.h.
 
 #include "dispatch_timing.h"
+#include "observation_policy.h"
 
 #include <chrono>
 #include <cstdio>
@@ -20,7 +21,7 @@ uint64_t g_cache_gate[2] = {};
 // counter surface, not an armed probe. 1009 is the modulus already used by
 // the scheduler sampler (prime, so it does not phase-lock to any power-of-two
 // periodicity in dispatch volume).
-uint64_t g_modulus = 1009u;
+uint64_t g_modulus = kNdsLeanDiagnostics ? 0u : 1009u;
 // Seeded to 1.0 (ticks treated as ns), never 0.0: the sampling gate on the
 // hot path must not call ensure_calibrated(), so if a build ever reaches a
 // dispatch before nds_dispatch_timing_init() runs, the fallback must still
@@ -36,8 +37,9 @@ using WallClock = std::chrono::steady_clock;
 bool g_calibrated = false;
 
 uint64_t parse_modulus() {
+    if (!NDS_DIAGNOSTIC_RINGS) return 0;
     const char* v = std::getenv("NDS_PROFILE_DISPATCH");
-    if (!v || !v[0]) return 1009u;
+    if (!v || !v[0]) return kNdsLeanDiagnostics ? 0u : 1009u;
     if (std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0)
         return 0u;
     if (std::strcmp(v, "exact") == 0 || std::strcmp(v, "every") == 0)
@@ -113,6 +115,17 @@ void ensure_calibrated() {
     if (g_calibrated) return;
     g_calibrated = true;
     g_modulus = parse_modulus();
+    if (!NDS_DIAGNOSTIC_RINGS) {
+#if NDS_REVIEW_INTERFACE
+        // The existing emulation-stage aggregates share this clock even
+        // when per-dispatch sampling and all debug rings remain disabled.
+        const char* stages = std::getenv("NDS_PROFILE_EMU");
+        if (!stages || !stages[0] || std::strcmp(stages, "0") == 0 ||
+            std::strcmp(stages, "off") == 0) return;
+#else
+        return;
+#endif
+    }
     g_ns_per_tick = measure_ns_per_tick();
     g_overhead_ticks = measure_overhead_ticks();
 }

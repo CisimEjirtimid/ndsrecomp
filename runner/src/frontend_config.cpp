@@ -4,9 +4,11 @@
 #include <cctype>
 #include <exception>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <vector>
 
+#include "gpu2d_window.h"
 #include "toml.hpp"
 
 namespace {
@@ -20,6 +22,67 @@ std::string lower_ascii(std::string value) {
 }
 
 }  // namespace
+
+bool nds_save_runtime_settings(const NdsFrontendOptions& options,
+                                bool mouse_changed, bool gap_changed) {
+    if (!mouse_changed && !gap_changed) return true;
+    if (options.runtime_settings_path.empty()) return false;
+    const std::filesystem::path path(options.runtime_settings_path);
+    std::error_code error;
+    if (!path.parent_path().empty()) {
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error) return false;
+    }
+    const std::string sensitivity = "mouse_sensitivity=" +
+        std::to_string(options.relative_mouse_sensitivity);
+    const std::string gap = std::string("screen_gap=") + (options.screen_gap ? "true" : "false");
+    const std::string gap_size = "screen_gap_size=" + std::to_string(nds_screen_gap_size(options.screen_gap_size));
+    bool saw_version = false, saw_sensitivity = !mouse_changed, saw_gap = !gap_changed, saw_gap_size = !gap_changed;
+    std::vector<std::string> lines;
+    {
+        std::ifstream file(path);
+        if (!file && std::filesystem::exists(path)) return false;
+        std::string line;
+        while (std::getline(file, line)) {
+            const size_t equals = line.find('=');
+            const std::string key = line.substr(0, equals);
+            if (key == "settings_version") saw_version = true;
+            // Retired setting: Automatic Quality was removed, so a value left
+            // by an older build is dropped whenever the file is rewritten.
+            if (key == "automatic_quality") continue;
+            if (key == "mouse_sensitivity" && mouse_changed) {
+                line = sensitivity;
+                saw_sensitivity = true;
+            }
+            if (key == "screen_gap" && gap_changed) {
+                line = gap;
+                saw_gap = true;
+            }
+            if (key == "screen_gap_size" && gap_changed) {
+                line = gap_size;
+                saw_gap_size = true;
+            }
+            lines.push_back(line);
+        }
+        if (file.bad()) return false;
+    }
+    if (!saw_version) lines.insert(lines.begin(), "settings_version=12");
+    if (!saw_sensitivity) lines.push_back(sensitivity);
+    if (!saw_gap) lines.push_back(gap);
+    if (!saw_gap_size) lines.push_back(gap_size);
+    std::ofstream file(path, std::ios::trunc);
+    if (!file) return false;
+    for (const auto& line : lines) file << line << '\n';
+    return static_cast<bool>(file);
+}
+
+std::string nds_runtime_setting(const std::string& path, const std::string& key) {
+    std::ifstream file{std::filesystem::path(path)};
+    std::string line;
+    while (std::getline(file, line))
+        if (line.rfind(key + "=", 0) == 0) return line.substr(key.size() + 1);
+    return {};
+}
 
 static bool nds_set_virtual_stylus_binding(std::string* target,
                                            const std::string& value) {
@@ -49,6 +112,10 @@ bool nds_parse_screen_layout(const std::string& value,
     }
     if (normalized == "book-left" || normalized == "book_left") {
         *out = NdsScreenLayout::BookLeftHanded;
+        return true;
+    }
+    if (normalized == "pip" || normalized == "picture-in-picture") {
+        *out = NdsScreenLayout::PictureInPicture;
         return true;
     }
     return false;
@@ -128,6 +195,41 @@ std::string nds_rom_banner_title(const uint8_t* rom, size_t size) {
     return out;
 }
 
+bool nds_parse_pip_corner(const std::string& value, NdsPipCorner* out) {
+    if (!out) return false;
+    const auto v = lower_ascii(value);
+    if (v == "top-left") *out = NdsPipCorner::TopLeft;
+    else if (v == "top-right") *out = NdsPipCorner::TopRight;
+    else if (v == "bottom-left") *out = NdsPipCorner::BottomLeft;
+    else if (v == "bottom-right") *out = NdsPipCorner::BottomRight;
+    else return false;
+    return true;
+}
+bool nds_parse_pip_main_screen(const std::string& value, NdsPipMainScreen* out) {
+    if (!out) return false;
+    const auto v = lower_ascii(value);
+    if (v == "top") *out = NdsPipMainScreen::Top;
+    else if (v == "bottom") *out = NdsPipMainScreen::Bottom;
+    else return false;
+    return true;
+}
+const char* nds_pip_corner_name(NdsPipCorner value) {
+    switch (value) {
+        case NdsPipCorner::TopLeft: return "top-left";
+        case NdsPipCorner::TopRight: return "top-right";
+        case NdsPipCorner::BottomLeft: return "bottom-left";
+        default: return "bottom-right";
+    }
+}
+const char* nds_pip_main_screen_name(NdsPipMainScreen value) {
+    return value == NdsPipMainScreen::Bottom ? "bottom" : "top";
+}
+bool nds_pip_swap_allowed(const NdsFrontendOptions& options) {
+    return options.pip_allow_swap &&
+        options.savestate_rom_sha1 != "691e00d9a5dd80b04f80cc7559503e8b06848785" &&
+        options.savestate_rom_sha1 != "90164d1ac127ee5f9815ea4ae7de798c7b5fc629";
+}
+
 bool nds_parse_fullscreen_mode(const std::string& value,
                                NdsFullscreenMode* out) {
     if (!out) return false;
@@ -193,8 +295,8 @@ bool nds_parse_widescreen_width(const std::string& value, uint16_t* out) {
     char* end = nullptr;
     const long parsed = std::strtol(value.c_str(), &end, 10);
     if (!end || *end != '\0' ||
-        (parsed != 256 && parsed != 320 &&
-         parsed != 384 && parsed != 448)) {
+        (parsed != 256 && parsed != 320 && parsed != 342 &&
+         parsed != 384 && parsed != 448 && parsed != 684)) {
         return false;
     }
     *out = static_cast<uint16_t>(parsed);
@@ -214,7 +316,7 @@ bool nds_parse_internal_resolution(const std::string& value, uint8_t* out) {
     if (!out || value.empty()) return false;
     char* end = nullptr;
     const long parsed = std::strtol(value.c_str(), &end, 10);
-    if (!end || *end != '\0' || parsed < 1 || parsed > 8) return false;
+    if (!end || *end != '\0' || parsed < 1 || parsed > 12) return false;
     *out = static_cast<uint8_t>(parsed);
     return true;
 }
@@ -288,6 +390,15 @@ bool nds_parse_on_off(const std::string& value, bool* out) {
         return true;
     }
     return false;
+}
+
+bool nds_parse_screen_gap_size(const std::string& value, int* out) {
+    if (!out || value.empty()) return false;
+    char* end = nullptr;
+    const long parsed = std::strtol(value.c_str(), &end, 10);
+    if (end == value.c_str() || *end != '\0') return false;
+    *out = nds_screen_gap_size(static_cast<int>(std::clamp(parsed, 0L, 1000L)));
+    return true;
 }
 
 bool nds_parse_mouse_sensitivity(const std::string& value, uint16_t* out) {
@@ -488,13 +599,16 @@ bool nds_parse_startup_mode(const std::string& value,
 bool nds_parse_boot_mode(const std::string& value, NdsBootMode* out) {
     if (!out) return false;
     const std::string normalized = lower_ascii(value);
-    if (normalized == "lle" || normalized == "firmware" ||
-        normalized == "default") {
+    if (normalized == "lle" || normalized == "default") {
         *out = NdsBootMode::Lle;
         return true;
     }
     if (normalized == "direct") {
         *out = NdsBootMode::Direct;
+        return true;
+    }
+    if (normalized == "firmware") {
+        *out = NdsBootMode::Firmware;
         return true;
     }
     return false;
@@ -523,6 +637,7 @@ bool nds_parse_local_wireless_base_port(const std::string& value,
 const char* nds_screen_layout_name(NdsScreenLayout value) {
     switch (value) {
     case NdsScreenLayout::Separate: return "separate";
+    case NdsScreenLayout::PictureInPicture: return "pip";
     case NdsScreenLayout::Book: return "book";
     case NdsScreenLayout::BookLeftHanded: return "book-left";
     case NdsScreenLayout::Stacked: break;
@@ -551,7 +666,12 @@ const char* nds_startup_mode_name(NdsStartupMode value) {
 }
 
 const char* nds_boot_mode_name(NdsBootMode value) {
-    return value == NdsBootMode::Direct ? "direct" : "lle";
+    switch (value) {
+    case NdsBootMode::Firmware: return "firmware";
+    case NdsBootMode::Direct: return "direct";
+    case NdsBootMode::Lle: return "lle";
+    }
+    return "lle";
 }
 
 const char* nds_adaptive_screens_name(uint8_t value) {
@@ -579,6 +699,7 @@ bool nds_load_frontend_config(const std::string& path,
     }
 
     if (const toml::table* game = root["game"].as_table()) {
+        options->title_id = (*game)["id"].value_or(std::string{});
         if (const auto value = (*game)["sha1"].value<std::string>()) {
             const bool invalid_length = value->size() != 40u;
             const bool invalid_character = std::any_of(
@@ -614,7 +735,7 @@ bool nds_load_frontend_config(const std::string& path,
         if (const auto value = (*system)["boot"].value<std::string>()) {
             if (!nds_parse_boot_mode(*value, &options->boot_mode)) {
                 if (error) {
-                    *error = "system.boot must be lle or direct";
+                    *error = "system.boot must be lle, direct or firmware";
                 }
                 return false;
             }
@@ -660,11 +781,41 @@ bool nds_load_frontend_config(const std::string& path,
                 if (error) {
                     *error =
                         "display.screen_layout must be stacked, separate, "
-                        "book or book-left";
+                        "pip, book or book-left";
                 }
                 return false;
             }
         }
+        if (const auto node = (*display)["screen_gap"]) {
+            const auto flag = node.value_exact<bool>();
+            if (!flag) {
+                if (error) *error = "display.screen_gap must be true or false";
+                return false;
+            }
+            options->screen_gap = *flag;
+        }
+        if (const auto node = (*display)["screen_gap_size"]) {
+            const auto lines = node.value_exact<int64_t>();
+            if (!lines) {
+                if (error) *error = "display.screen_gap_size must be a whole number of lines";
+                return false;
+            }
+            options->screen_gap_size = nds_screen_gap_size(static_cast<int>(std::clamp<int64_t>(*lines, 0, 1000)));
+        }
+        if (const auto value = (*display)["pip_corner"].value<std::string>()) {
+            if (!nds_parse_pip_corner(*value, &options->pip_corner)) {
+                if (error) *error = "display.pip_corner must be top-left, top-right, bottom-left, or bottom-right";
+                return false;
+            }
+        }
+        if (const auto value = (*display)["pip_main_screen"].value<std::string>()) {
+            if (!nds_parse_pip_main_screen(*value, &options->pip_main_screen)) {
+                if (error) *error = "display.pip_main_screen must be top or bottom";
+                return false;
+            }
+        }
+        if (const auto value = (*display)["pip_allow_swap"].value<bool>())
+            options->pip_allow_swap = *value;
         if (const auto value =
                 (*display)["adaptive_widescreen"].value<std::string>()) {
             if (!nds_parse_adaptive_screens(*value,
@@ -695,8 +846,8 @@ bool nds_load_frontend_config(const std::string& path,
             if (!nds_parse_widescreen_width(std::to_string(*value), &width)) {
                 if (error) {
                     *error =
-                        "display.adaptive_width must be 256, 320, 384, "
-                        "or 448";
+                        "display.adaptive_width must be 256, 320, 342, 384, "
+                        "448, or 684";
                 }
                 return false;
             }
@@ -717,6 +868,10 @@ bool nds_load_frontend_config(const std::string& path,
         if (const auto value =
                 (*display)["adaptive_hud_anchor"].value<bool>()) {
             options->adaptive_hud_anchor = *value;
+        }
+        if (const auto value =
+                (*display)["adaptive_hud_gap_fill"].value<bool>()) {
+            options->adaptive_hud_gap_fill = *value;
         }
         if (const auto value =
                 (*display)["adaptive_center_native"].value<bool>()) {
@@ -752,6 +907,70 @@ bool nds_load_frontend_config(const std::string& path,
             options->adaptive_hud_center_width =
                 static_cast<uint16_t>(*value);
         }
+        // Exact-length integer array within [lo, hi]; false with an error
+        // naming the key when present but malformed.
+        auto int_array = [&](const char* key, size_t size, int64_t lo,
+                             int64_t hi, int16_t* out, bool* present) {
+            *present = false;
+            const toml::node* node = display->get(key);
+            if (!node) return true;
+            const toml::array* items = node->as_array();
+            bool ok = items && items->size() == size;
+            for (size_t i = 0; ok && i < size; ++i) {
+                const auto item = (*items)[i].value<int64_t>();
+                ok = item && *item >= lo && *item <= hi;
+                if (ok) out[i] = static_cast<int16_t>(*item);
+            }
+            if (!ok) {
+                if (error) {
+                    *error = std::string("display.") + key + " must be " +
+                             std::to_string(size) + " integers from " +
+                             std::to_string(lo) + " through " +
+                             std::to_string(hi);
+                }
+                return false;
+            }
+            *present = true;
+            return true;
+        };
+        bool gap_source = false, gap_scroll = false;
+        int16_t source[2] = {-1, -1};
+        int16_t scroll[4] = {-1, -1, -1, -1};
+        if (!int_array("adaptive_hud_gap_source", 2, 0, 255, source,
+                       &gap_source) ||
+            !int_array("adaptive_hud_gap_scroll_x", 4, -1, 511, scroll,
+                       &gap_scroll))
+            return false;
+        if (gap_source) {
+            const int center = options->adaptive_hud_center_width;
+            if (!options->adaptive_hud_anchor ||
+                !options->adaptive_hud_gap_fill ||
+                !nds_gpu2d_adaptive_hud_gap_source_valid(0, source[0],
+                                                         center) ||
+                !nds_gpu2d_adaptive_hud_gap_source_valid(1, source[1],
+                                                         center)) {
+                if (error) {
+                    *error =
+                        "display.adaptive_hud_gap_source needs "
+                        "adaptive_hud_anchor and adaptive_hud_gap_fill, and "
+                        "one column in each outer anchored band (left of and "
+                        "right of adaptive_hud_center_width)";
+                }
+                return false;
+            }
+            std::copy_n(source, 2, options->adaptive_hud_gap_source);
+        }
+        if (gap_scroll) {
+            if (!gap_source) {
+                if (error) {
+                    *error =
+                        "display.adaptive_hud_gap_scroll_x needs "
+                        "display.adaptive_hud_gap_source";
+                }
+                return false;
+            }
+            std::copy_n(scroll, 4, options->adaptive_hud_gap_scroll_x);
+        }
         if (options->adaptive_supported != NDS_ADAPTIVE_NONE &&
             options->expected_rom_sha1.empty()) {
             if (error) {
@@ -760,6 +979,8 @@ bool nds_load_frontend_config(const std::string& path,
             }
             return false;
         }
+        // display.automatic_quality is retired. Configurations written by
+        // older launchers may still carry it; it is ignored, not rejected.
         if (const auto value =
                 (*display)["supersampling"].value<int64_t>()) {
             if (!nds_parse_supersampling(std::to_string(*value),
@@ -821,7 +1042,7 @@ bool nds_load_frontend_config(const std::string& path,
             if (!nds_parse_internal_resolution(
                     std::to_string(*value), &options->internal_resolution)) {
                 if (error) {
-                    *error = "display.internal_resolution must be 1..8";
+                    *error = "display.internal_resolution must be 1..12";
                 }
                 return false;
             }

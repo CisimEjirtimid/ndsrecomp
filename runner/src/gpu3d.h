@@ -2,6 +2,13 @@
 
 #include <cstdint>
 #include <vector>
+#include <span>
+namespace nds_native_3d { struct Mesh; }
+void nds_gpu3d_native_operation(uint8_t command, std::span<const uint32_t> parameters);
+void nds_gpu3d_native_mesh(const nds_native_3d::Mesh& mesh);
+bool nds_gpu3d_has_native_geometry();
+struct NdsHeadroomGpuCounters;
+void nds_gpu3d_headroom_counters(NdsHeadroomGpuCounters&);
 
 // Bridge to the vendored melonDS GPU3D geometry/rasterizer device model
 // (runner/vendor/melonds/, GPL-3.0-or-later — see THIRD_PARTY_ATTRIBUTION.md).
@@ -40,6 +47,9 @@ bool nds_gpu3d_renderer_requires_compute();
 // renderer selected. use_soft_renderer() explicitly restores the fallback.
 bool nds_gpu3d_use_compute_renderer();
 bool nds_gpu3d_compute_renderer_built();
+// The historical compute API owns the common accelerated transport. This
+// reports the backend selected at build time, including native GL builds.
+const char* nds_gpu3d_compiled_accelerated_backend();
 bool nds_gpu3d_compute_runtime_failed();
 // Host presentation handle for the accelerated renderer's integer
 // RGB6/alpha5 surface. Valid only while its OpenGL context is current.
@@ -57,19 +67,17 @@ uint32_t nds_gpu3d_compute_output_texture();
 //
 // nds_gpu3d_set_internal_scale() must be set before
 // nds_gpu3d_use_compute_renderer(): the scale is a baked shader constant and
-// sizes every framebuffer allocation. The runtime setter rebuilds the active
-// accelerated renderer for the governor path. Both return false for an
-// out-of-range scale (valid range 1..8).
+// sizes every framebuffer allocation. Returns false for an out-of-range
+// scale (valid range 1..12).
 bool nds_gpu3d_set_internal_scale(uint8_t scale);
-bool nds_gpu3d_set_runtime_internal_scale(uint8_t scale);
 // Rebuilds the active accelerated renderer at its current scale, so texture
 // settings (filter, texture pack) take effect; the soft renderer ignores it.
 bool nds_gpu3d_rebuild_renderer();
 // Whether the accelerated (compute) renderer is the active one.
 bool nds_gpu3d_is_accelerated();
 uint8_t nds_gpu3d_internal_scale();
-void nds_gpu3d_set_display_readback_latency(bool enabled);
-bool nds_gpu3d_display_readback_latency();
+// Visibility is guest state, independent of whether a CPU readback exists.
+bool nds_gpu3d_display_visible();
 // Presentation handle for the high-resolution RGBA8 surface, whose channels
 // carry the same RGB6/alpha5 values as the integer surface above, normalized
 // by 63 and 31. Zero unless an accelerated renderer is active at scale > 1.
@@ -115,12 +123,13 @@ struct NdsGpu3dProfile {
     uint64_t compute_map_calls;
     // ALWAYS-ON (unlike every field above, which needs NDS_PROFILE_GPU): the
     // wall time compute_finish_readback() spends waiting for and consuming the
-    // pixel-pack readback. This is the cost governor stage 1 defers off the
-    // critical path, so the governor has to be able to read it in every build.
+    // pixel-pack readback. The frame-latency trace reads it in every build.
     uint64_t compute_readback_ns;
     uint64_t compute_readback_calls;
 };
 void nds_gpu3d_profile(NdsGpu3dProfile* out);
+// Host-only immutable capture-copy counters; unavailable paths return zeros.
+bool nds_gpu3d_capture_copy_counts(uint64_t* texture, uint64_t* palette);
 void nds_gpu3d_debug_history_reset();
 
 // ARM9 3D register window: DISP3DCNT (0x04000060..63) plus the melonDS
@@ -130,6 +139,11 @@ void nds_gpu3d_debug_history_reset();
 bool nds_gpu3d_reg_addr(uint32_t addr);
 uint32_t nds_gpu3d_read(uint32_t addr, uint32_t width);
 void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width);
+// Build-selected MPH geometry stream: one page-bounded scheduler slice of
+// contiguous Main RAM. Returns consumed words, stopping on real FIFO stall.
+uint32_t nds_gpu3d_command_batch(uint32_t source, uint32_t words,
+                               uint32_t offset, uint32_t count, bool stop_on_stall);
+const char* nds_gpu3d_command_batch_json();
 
 // POWCNT1 (ARM9 0x04000304): bit3 enables the geometry engine, bit2 the
 // rendering engine, matching melonDS GPU::SetPowerCnt.
@@ -168,6 +182,11 @@ void nds_gpu3d_start_frame();
 // RenderXPos horizontal scroll; zero-filled while AbortFrame is set). The
 // returned 256-entry buffer is valid until the next call.
 const uint32_t* nds_gpu3d_line(int line);
+// Guest VRAM capture uses the portable raster in native-GL builds.
+const uint32_t* nds_gpu3d_capture_line(int line);
+// Recover a GPU-resident display frame when a direct-present frame acquires a
+// CPU consumer mid-frame. No-op for software or an already current CPU copy.
+void nds_gpu3d_sync_display_frame();
 
 // Opt-in host-only widened raster surface. The native line API above always
 // returns the centered 256-pixel hardware viewport for the faithful 2D
@@ -303,6 +322,11 @@ struct NdsGpu3dPolygonSnapshot {
     int32_t max_y;
     uint32_t min_z;
     uint32_t max_z;
+    // Final per-vertex texture coordinates (1.11.4, after any texgen mode).
+    int32_t min_s;
+    int32_t max_s;
+    int32_t min_t;
+    int32_t max_t;
 };
 uint32_t nds_gpu3d_render_polygon_count();
 bool nds_gpu3d_render_polygon(uint32_t index,

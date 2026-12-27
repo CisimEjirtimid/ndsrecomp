@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(nds_recompile VERSION 0.6.10 LANGUAGES CXX)
+project(nds_recompile VERSION 0.6.12 LANGUAGES CXX)
 
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/NdsCompilerCache.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/NdsJobPools.cmake")
@@ -30,6 +30,11 @@ add_executable(interpreter_cycle_test
     tests/interpreter_cycle_test.cpp)
 target_link_libraries(interpreter_cycle_test PRIVATE nds_armv4t)
 
+add_executable(reloc_scan_test tests/reloc_scan_test.cpp finder/reloc_scan.cpp)
+target_include_directories(reloc_scan_test PRIVATE finder)
+target_link_libraries(reloc_scan_test PRIVATE nds_armv4t)
+add_test(NAME reloc_scan_test COMMAND reloc_scan_test)
+
 add_executable(hle_manifest_test
     tests/hle_manifest_test.cpp
     finder/config.cpp
@@ -42,6 +47,7 @@ add_test(NAME hle_manifest_test COMMAND hle_manifest_test)
 # The recompiler driver: config + function finder + audit/emit.
 add_executable(nds_recompile
     src/main.cpp
+    src/flat_codegen.cpp
     finder/config.cpp
     finder/function_finder.cpp
     finder/reloc_scan.cpp
@@ -84,6 +90,22 @@ add_test(NAME codegen_golden
 # two projects configure separately.
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  add_test(NAME output_errors
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_LIST_DIR}/tests/test_output_errors.py"
+      --recompiler $<TARGET_FILE:nds_recompile>
+      --work "${CMAKE_CURRENT_BINARY_DIR}/output-errors-work")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+    add_test(NAME flat_execution_semantics
+      COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_flat_execution.py"
+        --recompiler $<TARGET_FILE:nds_recompile>
+        --compiler "${CMAKE_CXX_COMPILER}"
+        --core-library $<TARGET_FILE:nds_armv4t>
+        --runtime-include "${CMAKE_CURRENT_LIST_DIR}/armv4t"
+        --core-include "${CMAKE_CURRENT_LIST_DIR}/../external/arm-recomp-core/common"
+        --work "${CMAKE_CURRENT_BINARY_DIR}/flat-execution-work")
+  endif()
   add_test(
       NAME live_shard_identity_test
       COMMAND "${Python3_EXECUTABLE}"

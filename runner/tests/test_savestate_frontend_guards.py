@@ -25,15 +25,21 @@ def check(name, condition, detail=""):
         failures.append(name)
 
 
+# The work a load needs is one lambda, shared by the slot hotkey and
+# --load-state; the hotkey's branch must call it.
 load_branch = re.search(
-    r"if\s*\(\s*result\.success\s*&&\s*state_command\.action\s*==\s*"
-    r"NdsSavestateSlotAction::Load\s*\)\s*\{(?P<body>.*?)"
-    r"\n\s*\}\s*\n\s*\}\s*else\s+if\s*\(scancode == SDL_SCANCODE_ESCAPE\)",
+    r"auto after_state_load = \[&\][^{]*\{(?P<body>.*?)\n    \};",
     source,
     re.S,
 )
+hotkey_calls = re.search(
+    r"if\s*\(\s*result\.success\s*&&\s*state_command\.action\s*==\s*"
+    r"NdsSavestateSlotAction::Load\s*\)\s*\{?\s*after_state_load\(\);",
+    source,
+)
 
 check("successful load branch exists", load_branch is not None)
+check("slot hotkey runs it after a successful load", hotkey_calls is not None)
 body = load_branch.group("body") if load_branch else ""
 check("successful load invalidates blend cache", "blend_cache.valid = false;" in body)
 check("successful load republishes host keys", "publish_keys();" in body)

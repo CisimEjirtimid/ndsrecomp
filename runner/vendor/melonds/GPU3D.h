@@ -1,3 +1,4 @@
+#include "../../src/display_limits.h"
 /*
     Copyright 2016-2024 melonDS team
 
@@ -25,6 +26,7 @@
 
 #include "Savestate.h"
 #include "FIFO.h"
+#include "GPU3D_ProjectionCache.h"
 
 namespace melonDS
 {
@@ -185,6 +187,12 @@ public:
     const u32* GetAttrLine(int line) noexcept;
 
     void WriteToGXFIFO(u32 val) noexcept;
+    // Native ingress supplies predecoded packed words; effects still enter
+    // the ordinary FIFO and execute through the unchanged geometry engine.
+    static const u8* CommandParamCounts() noexcept;
+    void WriteDecodedGXFIFO(u32 value, const u8* commands, u32 count) noexcept;
+    ProjectionCache NativeProjectionCache;
+    void ProjectVertex(Vertex* vertex) noexcept;
 
     [[nodiscard]] bool IsRendererAccelerated() const noexcept;
     [[nodiscard]] Renderer3D& GetCurrentRenderer() noexcept { return *CurrentRenderer; }
@@ -206,10 +214,13 @@ private:
         struct
         {
             u32 Param;
-            u8 Command;
+            // FIFO snapshots copy the full eight-byte entry. A byte command
+            // left three host-padding bytes undefined at every producer.
+            u32 Command;
         };
 
     } CmdFIFOEntry;
+    static_assert(sizeof(CmdFIFOEntry) == sizeof(u64));
 
     void UpdateClipMatrix() noexcept;
     void ResetRenderingState() noexcept;
@@ -424,8 +435,8 @@ public:
 
     u32 FlushRequest = 0;
     u32 FlushAttributes = 0;
-    u32 ScrolledLine[448]; // not part of the hardware state, don't serialize
-    u32 ScrolledAttrLine[448]; // host presentation metadata
+    u32 ScrolledLine[kNdsMaxAdaptiveWidth]; // not part of the hardware state, don't serialize
+    u32 ScrolledAttrLine[kNdsMaxAdaptiveWidth]; // host presentation metadata
 };
 
 class Renderer3D

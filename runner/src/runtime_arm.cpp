@@ -8,8 +8,23 @@
 // always-on trace ring, the cooperative yield/halt, and lifecycle.
 
 #include "runtime_arm.h"
+#include "build_policy.h"
+#include "physical_write.h"
+#if defined(NDS_WHOLE_ASSETS)
+#include "whole_asset_service.h"
+#endif
+#if defined(NDS_ARM9_DYNARMIC)
+#include "arm9_native.h"
+#endif
+#include "guest_job_profile.h"
+#if defined(NDS_MKDS_PERFORMANCE) || defined(NDS_MPH_PERFORMANCE) || defined(NDS_NATIVE_CPU)
+#include "execution_model.h"
+#endif
 #if defined(NDS_MPH_MATH_HLE)
 #include "hle_mph_math.h"
+#endif
+#if defined(NDS_MPH_SUBMIT_HLE)
+#include "hle_mph_submit.h"
 #endif
 
 #include <algorithm>
@@ -31,6 +46,9 @@
 
 #include "state.h"
 #include "savestate.h"
+#if defined(NDS_PLATFORM_EXTENSION)
+#include "platform_extension.h"
+#endif
 #include "io.h"
 #include "tier3.h"
 #include "diagnostics.h"
@@ -545,6 +563,27 @@ const CachedStaticLookup* lookup_static_cached_impl(const CpuCtx& c,
         slot = {};
         return nullptr;
     }
+#if defined(NDS_MPH_SUBMIT_HLE)
+    if (hit) {
+        const auto replacement = mph_submit::resolve(g_nds_active, pc, thumb);
+        if (replacement.guard_size) {
+            // Include dependencies even for a rejected binding. Changing an
+            // IRQ helper must invalidate a cached decline just like a hit.
+            if (!cache_validation_pages(slot, replacement.validation)) {
+                slot = {}; return nullptr;
+            }
+        }
+        if (replacement.function) {
+            CachedStaticLookup expanded = slot;
+            expanded.validation = replacement.validation;
+            expanded.page_count = 0;
+            if (cache_validation_pages(expanded, replacement.validation)) {
+                expanded.fn = replacement.function;
+                slot = expanded;
+            }
+        }
+    }
+#endif
 #if defined(NDS_MPH_MATH_HLE)
     // Build-selected whole-operation replacements share the existing cache
     // and content guards. Warm calls/direct links incur no HLE selector branch.
@@ -553,10 +592,22 @@ const CachedStaticLookup* lookup_static_cached_impl(const CpuCtx& c,
                                                 hit->validation)) {
             slot.fn = replacement;
         }
+        const auto matrix = mph_hle::resolve_matrix(g_nds_active, pc, thumb);
+        if (matrix.validation) {
+            if (!cache_validation_pages(slot, matrix.validation)) {
+                slot = {}; return nullptr;
+            }
+            if (matrix.function) {
+                slot.validation = matrix.validation;
+                slot.fn = matrix.function;
+            }
+        }
     }
 #endif
 #if defined(NDS_MKDS_HLE)
-    if (hit) {
+    // A complete service proof also owns its resumable guest PCs. They need
+    // not coincide with an older generated bank's split points.
+    if (hit || mkds_hle::is_entry(g_nds_active, pc, thumb)) {
         const auto replacement = mkds_hle::resolve(g_nds_active, pc, thumb);
         // A rejected operation must also observe its full range. Otherwise a
         // later repair on a page outside the native prefix leaves a cached
@@ -582,7 +633,28 @@ const CachedStaticLookup* lookup_static_cached_impl(const CpuCtx& c,
         }
     }
 #endif
-    return hit ? &slot : nullptr;
+#if defined(NDS_WHOLE_ASSETS)
+    if(hit||nds_assets::is_entry(g_nds_active,pc,thumb)) {
+        const auto replacement=nds_assets::resolve(g_nds_active,pc,thumb);
+        if(replacement.guard_size) {
+            const uint32_t last=(replacement.guard_start+replacement.guard_size-1)&~0xfffu;
+            for(uint32_t page=replacement.guard_start&~0xfffu;;page+=4096) {
+                if(!cache_page_generation(slot,page)){slot={};return nullptr;}
+                if(page==last)break;
+            }
+            if(replacement.validation&&!cache_validation_pages(slot,replacement.validation)){
+                slot={};return nullptr;
+            }
+        }
+        if(replacement.function) {
+            CachedStaticLookup expanded=slot;expanded.validation=replacement.validation;expanded.page_count=0;
+            if(cache_validation_pages(expanded,replacement.validation)){
+                expanded.fn=replacement.function;slot=expanded;
+            }
+        }
+    }
+#endif
+    return slot.fn ? &slot : nullptr;
 }
 
 // Single dispatch chokepoint. Both consumers -- runtime_dispatch (native
@@ -673,6 +745,13 @@ bool guard_generation_changed(const StaticExecutionGuard& guard) {
         if (live_generation != guard.generation[i])
             return true;
     }
+    return false;
+}
+
+bool write_may_change_guard(const StaticExecutionGuard& guard,
+                            const uint32_t* first,uint32_t count) {
+    for(uint32_t page=0;page<guard.page_count;++page)
+        if(nds_physical_write_may_touch(first,count,guard.generation_ptr[page]))return true;
     return false;
 }
 
@@ -958,7 +1037,10 @@ extern "C" void runtime_request_yield_poll(void) { request_yield_poll(); }
 // instruction boundary, and the fast tick path does not look at it).
 extern "C" void runtime_clear_fast_limit(void) { g_nds_fast_limit = 0u; }
 
-extern "C" void runtime_note_code_write(void) {
+static void publish_code_write(const uint32_t* first,uint32_t count) {
+#if defined(NDS_ARM9_DYNARMIC)
+    nds_arm9_native_note_write_pages(first,count);
+#endif
     // beads-yjp.28: every guest RAM write funnels through here -- the slow bus
     // path (bus.cpp note_ram_write) and the generated-bank inline fast path
     // (runtime_arm.h nds_busf_note_write) alike -- so this single counter is
@@ -966,12 +1048,29 @@ extern "C" void runtime_note_code_write(void) {
     // paying a generation lookup per interpreted instruction.
     ++g_coverage_write_epoch;
     if (g_static_guard && !g_static_guard->invalidated &&
+        write_may_change_guard(*g_static_guard,first,count) &&
         guard_generation_changed(*g_static_guard)) {
         if (!refresh_guard_after_generation_change(*g_static_guard)) {
             g_static_guard->invalidated = true;
             request_yield_poll();
         }
     }
+}
+
+extern "C" void runtime_note_code_write_pages(const uint32_t* first,uint32_t count) {
+    publish_code_write(first,count);
+}
+extern "C" void runtime_note_code_write(void) {
+    publish_code_write(nullptr,0);
+}
+
+extern "C" uint64_t* runtime_native_store_epoch(void) {
+    return &g_coverage_write_epoch;
+}
+extern "C" uint32_t runtime_native_store_window(void) {
+    // Nested callers are revalidated by StaticGuardScope on unwind. An active
+    // current guard and all traced execution keep immediate callback handling.
+    return !g_runtime_deep_trace && !g_static_guard;
 }
 
 extern "C" void runtime_note_live_write(uint32_t addr, uint32_t width,
@@ -1185,7 +1284,7 @@ extern "C" void nds_set_cycle_cap(unsigned long long cap) {
 }
 extern "C" void nds_reschedule_slice(unsigned long long system_deadline) {
     const unsigned long long cpu_deadline =
-        (g_nds_active == NDS_ARM9) ? (system_deadline << 1u) : system_deadline;
+        (g_nds_active == NDS_ARM9) ? (system_deadline << NDS_ARM9_CLOCK_SHIFT) : system_deadline;
     if (g_cycle_cap == 0 || cpu_deadline < g_cycle_cap) {
         g_cycle_cap = cpu_deadline;
         // A device scheduled an EARLIER deadline than the published limit.
@@ -1204,7 +1303,9 @@ extern "C" int nds_slice_over(void) {
     return (g_cycle_cap != 0 && g_runtime_cycles >= g_cycle_cap) ? 1 : 0;
 }
 extern "C" uint32_t nds_exception_base(void) {
-    return g_ctx[g_nds_active].exc_base;
+    // Vector selection is CPU state, independent of whether a static BIOS
+    // dispatch bank was compiled. A counted BIOS miss uses the same vectors.
+    return g_nds_active == NDS_ARM9 && g_cp15.high_vectors ? 0xFFFF0000u : 0u;
 }
 
 // Terminal halt for the active CPU: unwind now and don't resume it.
@@ -1241,10 +1342,15 @@ const char* trace_kind_name(uint32_t k) {
 }
 }  // namespace
 
-extern "C" uint32_t g_runtime_deep_trace = 1u;
+extern "C" uint32_t g_runtime_deep_trace = NDS_DIAGNOSTIC_RINGS;
 
 extern "C" void runtime_set_deep_trace(uint32_t on) {
+#if defined(NDS_DEEP_TRACE_SWITCH)
     g_runtime_deep_trace = on ? 1u : 0u;
+#else
+    (void)on; // ABI compatibility; ring policy is fixed by the engine build.
+    g_runtime_deep_trace = NDS_DIAGNOSTIC_RINGS;
+#endif
     nds_insn_hook_recompute();
 }
 
@@ -1258,8 +1364,8 @@ extern "C" void runtime_trace_event_slow(uint32_t kind, uint32_t pc,
                                         uint32_t addr, uint32_t value,
                                         uint32_t aux) {
     // The trace ring is diagnostic state, not guest-visible state. Avoid all
-    // recording overhead during normal play; the debug server can enable it
-    // live with the deep_trace command when a trace is needed.
+    // recording overhead in release builds. Development builds record under
+    // the engine property; debug commands query this policy without changing it.
     if (!g_runtime_deep_trace) return;
     RuntimeTraceEntry& e = g_trace[g_trace_w];
     e.seq = ++g_trace_seq; e.cycles = g_runtime_cycles; e.kind = kind;
@@ -1661,6 +1767,13 @@ void runtime_dispatch_impl(uint32_t target_pc, NdsLinkSlot* linked) {
         // preserve the interworking bit in their target value; generated bank
         // prologues and the architectural register view require aligned R15.
         g_cpu.R[15] = pc;
+        // A native whole-operation replacement does not execute generated
+        // instruction hooks. Honor the existing debug breakpoint before any
+        // such entry can mutate its continuation or caller-visible output.
+        if (g_runtime_break_pc && pc == (g_runtime_break_pc & ~1u)) {
+            nds_halt("break pc");
+            return;
+        }
         runtime_trace_event(RUNTIME_TRACE_DISPATCH, pc, target_pc, 0, 0);
         const CpuCtx& c = g_ctx[g_nds_active];
         StaticGuardScope guard_scope;
@@ -1721,32 +1834,36 @@ void runtime_dispatch_impl(uint32_t target_pc, NdsLinkSlot* linked) {
         cost_region.close();
         if (entering_static) {
             guard_scope.invoke();
-            if (!tail.state.pending) return;
+            if (!tail.state.pending) {
+#if defined(NDS_MKDS_PERFORMANCE) || defined(NDS_MPH_PERFORMANCE) || defined(NDS_NATIVE_CPU)
+                // Flat regions carry returns in guest LR/stack, not the old
+                // host call stack. A reference/HLE callee can complete while
+                // an older native caller is still on that host stack. Unwind
+                // those implementation continuations and resume the completed
+                // guest PC through the scheduler instead of running them twice.
+                if (g_nds_active == NDS_ARM9 && nds_performance_execution())
+                    g_nds_unwinding = 1u;
+#endif
+                return;
+            }
             target_pc = tail.state.target_pc;
             linked = tail.state.linked;
             continue;
         }
-        if (g_discover_static_misses && static_bios_pc(pc)) {
-            runtime_discovery_note_static(pc, thumb ? 1u : 0u);
-            tier3_run(pc);
-            return;
-        }
-        // Tier 3: code copied into RAM at runtime (firmware boot, menu, and the
-        // ITCM-resident IRQ handler) has no static bank — run the guest's OWN
-        // bytes through the interpreter (PRINCIPLES.md "the one exception"),
-        // never an HLE model. The bus owns the memory map (covers ITCM mirror).
-        const bool mapped_writable = bus_addr_is_writable_ram(pc);
-        const bool has_provenance = mapped_writable &&
-            bus_range_has_write_provenance(pc, thumb ? 2u : 4u);
-        if (nds_dispatch_miss_decision(mapped_writable, has_provenance) ==
+        // A coverage miss is not an invalid address. Execute mapped guest
+        // bytes through the counted floor on both CPUs, including BIOS and
+        // clean RAM; live-byte guards still govern translated-bank admission.
+        const bool executable = bus_range_is_executable(pc, thumb ? 2u : 4u);
+        if (nds_dispatch_miss_decision(executable) ==
             NdsDispatchMissDecision::Tier3) {
+            if (g_discover_static_misses && static_bios_pc(pc))
+                runtime_discovery_note_static(pc, thumb ? 1u : 0u);
             live_overlay_note_lookup(g_nds_active, pc, target_pc, g_cpu.R[14],
                                      g_cpu.cpsr, nullptr, nullptr, 0u,
                                      "tier3");
             tier3_run(pc);
             return;
         }
-        if (mapped_writable) tier3_note_clean_ram_reject();
         live_overlay_note_lookup(g_nds_active, pc, target_pc, g_cpu.R[14],
                                  g_cpu.cpsr, nullptr, nullptr, 0u,
                                  "fatal");
@@ -1757,6 +1874,18 @@ void runtime_dispatch_impl(uint32_t target_pc, NdsLinkSlot* linked) {
 }  // namespace
 
 extern "C" void runtime_dispatch(uint32_t target_pc) {
+    runtime_dispatch_impl(target_pc, nullptr);
+}
+
+// Flat regions exit through the existing iterative trampoline. No host call or
+// hidden guest return is introduced for an architectural BL/BX transfer.
+extern "C" void runtime_region_tail(uint32_t target_pc) {
+    if (g_tail_dispatch && g_tail_dispatch->cpu == int(g_nds_active)) {
+        g_tail_dispatch->target_pc = target_pc;
+        g_tail_dispatch->linked = nullptr;
+        g_tail_dispatch->pending = true;
+        return;
+    }
     runtime_dispatch_impl(target_pc, nullptr);
 }
 
@@ -1945,15 +2074,15 @@ extern "C" void runtime_dispatch_bad_entry(uint32_t target_pc) {
     const bool thumb = (g_cpu.cpsr & CPSR_T_BIT) != 0;
     const uint32_t pc = target_pc & (thumb ? ~1u : ~3u);
     g_cpu.R[15] = pc;
-    const bool mapped_writable = bus_addr_is_writable_ram(pc);
-    const bool has_provenance = mapped_writable &&
-        bus_range_has_write_provenance(pc, thumb ? 2u : 4u);
-    if (nds_dispatch_miss_decision(mapped_writable, has_provenance) ==
+    const bool executable = bus_range_is_executable(pc, thumb ? 2u : 4u);
+    if (nds_dispatch_miss_decision(executable) ==
         NdsDispatchMissDecision::Tier3) {
         live_overlay_note_lookup(g_nds_active, pc, target_pc, g_cpu.R[14],
                                  g_cpu.cpsr, nullptr, nullptr, 0u,
                                  "bad-entry-tier3");
-        tier3_run(pc);
+        // This owner has no resume label at pc. Do not immediately select
+        // that same owner again inside tier3_run; retire one real instruction.
+        tier3_step_one(pc);
         return;
     }
     live_overlay_note_lookup(g_nds_active, pc, target_pc, g_cpu.R[14],
@@ -1971,11 +2100,9 @@ extern "C" void runtime_dispatch_miss(uint32_t target_pc) {
         "[dispatch-miss] cpu=%s pc=0x%08X %s (lr=0x%08X)\n",
         cpu, t, mode, g_cpu.R[14]);
 
-    // A miss INSIDE recompiled static ROM is a real non-function-start entry
-    // PC (a BIOS-ABI landing pad reached by a runtime-computed branch), NOT a
-    // Tier-3/HLE case. The finder's landing-pad discovery should normally seed
-    // it; if one slips through, it is a genuine entry fact — declare it. Never
-    // route static ROM to Tier-3.
+    // In the named stop-on-miss QA build, retain a useful entry-point hint
+    // for uncovered BIOS landing pads. Player builds already use the counted
+    // instruction floor for mapped BIOS bytes.
     const bool arm9 = (g_nds_active == NDS_ARM9);
     const bool in_static_rom =
         (arm9 && t >= 0xFFFF0000u) || (!arm9 && t < 0x00004000u);
@@ -1996,7 +2123,7 @@ extern "C" void runtime_dispatch_miss(uint32_t target_pc) {
             "  [!] dispatch miss INSIDE executable static %s BIOS ROM at 0x%08X\n"
             "      real non-function-start entry reached by a computed branch.\n"
             "      The finder's landing-pad discovery should seed it; if not,\n"
-            "      add this entry_point to the bank config (do NOT interpret ROM):\n",
+            "      this entry_point can improve the bank's translated coverage:\n",
             arm9 ? "ARM9" : "ARM7", t);
         if (have_range)
             std::fprintf(stderr,
@@ -2108,6 +2235,12 @@ extern "C" void runtime_call_cancel_return(uint32_t return_pc) {
     }
 }
 extern "C" uint32_t runtime_call_stack_depth(void) { return g_crs_depth; }
+
+NdsGuestJobSources runtime_guest_job_profile_sources() {
+    static_assert(sizeof(g_nds_active) == sizeof(uint32_t));
+    return {&g_cpu.R[15], &g_cpu.cpsr,
+        &g_nds_active, g_crs, &g_crs_depth, kCRS};
+}
 extern "C" const uint32_t* runtime_call_stack_data(void) { return g_crs; }
 extern "C" void runtime_call_stack_restore(const uint32_t* e, uint32_t d) {
     if (d > kCRS) d = kCRS; g_crs_depth = d;
@@ -2202,13 +2335,16 @@ extern "C" void runtime_restore_cpsr_from_spsr(void) {
 
 // ── SWI / IRQ (per-CPU exception base) ──────────────────────────────────
 extern "C" void runtime_swi(uint32_t swi_imm) {
+#if defined(NDS_PLATFORM_EXTENSION)
+    if (nds_platform_swi(swi_imm)) return;
+#endif
     uint32_t ret = g_cpu.R[15], saved = g_cpu.cpsr;
     runtime_trace_event(RUNTIME_TRACE_SWI, ret, swi_imm, saved, 0);
     uint32_t nc = (saved & ~(0x1Fu | CPSR_T_BIT)) | 0x13u | CPSR_I_BIT;
     unsigned ob = mode_to_bank(saved), nb = mode_to_bank(nc);
     if (ob != nb) { bank_out(ob, saved); bank_in(nb, nc); }
     g_cpu.cpsr = nc; g_cpu.banked_spsr[nb] = saved; g_cpu.R[14] = ret;
-    uint32_t base = g_ctx[g_nds_active].exc_base;
+    uint32_t base = nds_exception_base();
     g_cpu.R[15] = base + 0x08u;
     // ARM7: flat 3 (2S+1N), matching the static base table exactly (unchanged).
     // ARM9: melonDS charges SWI entry as a taken branch to the exception vector
@@ -2237,7 +2373,7 @@ extern "C" void runtime_irq(uint32_t return_address) {
     unsigned ob = mode_to_bank(saved), nb = mode_to_bank(nc);
     if (ob != nb) { bank_out(ob, saved); bank_in(nb, nc); }
     g_cpu.cpsr = nc; g_cpu.banked_spsr[nb] = saved; g_cpu.R[14] = return_address + 4u;
-    uint32_t base = g_ctx[g_nds_active].exc_base;
+    uint32_t base = nds_exception_base();
     g_cpu.R[15] = base + 0x18u;
     const uint32_t refill = g_nds_active == NDS_ARM9
         ? arm9_refill_cycles(base + 0x18u)
@@ -2263,6 +2399,9 @@ extern "C" void runtime_unimplemented_op(const char* op_name, uint32_t pc) {
     nds_halt("unimplemented op");
 }
 extern "C" void runtime_init(void*) {
+#if defined(NDS_ARM9_DYNARMIC)
+    nds_arm9_native_clear();
+#endif
     g_cpu_fast_poll = configured_cpu_fast_poll();
     g_cycle_fast_limit_enabled = configured_cycle_fast_limit();
     request_yield_poll();       // re-arm site: machine reset
@@ -2331,6 +2470,9 @@ bool runtime_savestate_import(const NdsRuntimeSaveState& in,
 }
 
 void runtime_savestate_invalidate_host_caches() {
+#if defined(NDS_ARM9_DYNARMIC)
+    nds_arm9_native_clear();
+#endif
     request_yield_poll();
     g_static_guard = nullptr;
     clear_dispatch_cache_all();

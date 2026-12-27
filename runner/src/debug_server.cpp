@@ -1,4 +1,7 @@
 #include "debug_server.h"
+#include "build_policy.h"
+#include <diagnostics_server.h>
+#include "savestate_slots.h"
 
 #include <algorithm>
 #include <array>
@@ -17,20 +20,52 @@
 #include <thread>
 
 #include "scheduler.h"
+#if defined(NDS_PLATFORM_EXTENSION)
+#include "platform_extension.h"
+#endif
+#if defined(NDS_OFFLINE_ARM7)
+#include "offline_arm7.h"
+#include "offline_arm7_sound.h"
+#if defined(NDS_WHOLE_ASSETS)
+#include "whole_asset_service.h"
+#endif
+#endif
 #include "savestate.h"
 #include "state.h"
+#include "execution_model.h"
+// Diagnostic entry points also have portable stubs when native ARM9 is absent.
+#include "arm9_native.h"
+#include "headroom.h"
+#include "execution_region.h"
+#include "execution_region_stats.h"
 #include "io.h"
 #include "frontend.h"
 #include "gpu2d.h"
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+#include "melonds_compute/ComputeHost.h"
+#include "melonds_compute/CpuSurvivorHost.h"
+#endif
 #include "gpu3d.h"
 #include "nds_title_plugin.h"
 #include "vram.h"
+#if defined(NDS_MKDS_MODEL_HLE)
+#include "hle_mkds_model.h"
+#endif
 #include "hle_profile.h"
 #if defined(NDS_MPH_MATH_HLE)
 #include "hle_mph_math.h"
 #endif
+#if defined(NDS_MPH_SUBMIT_HLE)
+#include "hle_mph_submit.h"
+#endif
 #if defined(NDS_MKDS_HLE)
 #include "hle_mkds.h"
+#if defined(NDS_MKDS_PIO_HLE)
+#include "hle_mkds_card_pio.h"
+#endif
+#if defined(NDS_MKDS_STREAM_HLE)
+#include "hle_mkds_stream.h"
+#endif
 #endif
 #include "host_profile.h"
 #include "dispatch_stats.h"
@@ -47,23 +82,10 @@
 #include "tier3.h"
 #include "title_patches.h"
 #include "title_plugin.h"
+#include "vram.h"
 
 extern "C" uint32_t g_runtime_break_pc;
 
-#ifdef _WIN32
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-using socket_t = SOCKET;
-#  define CLOSESOCK closesocket
-#else
-#  include <arpa/inet.h>
-#  include <netinet/in.h>
-#  include <sys/socket.h>
-#  include <unistd.h>
-using socket_t = int;
-#  define INVALID_SOCKET (-1)
-#  define CLOSESOCK ::close
-#endif
 
 namespace {
 
@@ -74,6 +96,7 @@ NdsSavestateIdentity g_savestate_identity;
 // rejected while the SDL frontend owns execution (psxrecomp model — query
 // the always-on rings instead of advancing the machine from a handler).
 bool g_play_mode = false;
+std::atomic<bool> g_transport_closing{false};
 
 const char HEX[] = "0123456789abcdef";
 
@@ -473,8 +496,60 @@ uint32_t spsr_for_mode(const ArmCpuState& c, uint32_t mode) {
 
 std::string handle(const std::string& line) {
     std::string cmd = json_str(line, "cmd");
+#if defined(NDS_OFFLINE_ARM7)
+    if (!g_play_mode && nds_offline_arm7_reset_pending() && g_reset_fn && cmd!="offline_arm7") {
+        nds_savestate_wait_for_pending_save();
+        g_reset_fn();
+    }
+#endif
+#if defined(NDS_PLATFORM_EXTENSION)
+    if (!g_play_mode && nds_platform_restarting() && g_reset_fn) g_reset_fn();
+    if (cmd == "platform") {
+        // As if the player closed the window.
+        const bool asked = json_bool(line, "close", false) && nds_platform_extension().close();
+        std::string text = nds_platform_extension().summary(), out;
+        for (const char c : text)
+            out += c == '\n' ? "\\n" : c == '"' || c == '\\' ? std::string("\\") + c : std::string(1, c);
+        return "{\"id\":\"" + std::string(nds_platform_extension().id) + "\",\"summary\":\"" + out +
+               "\",\"asked_to_leave\":" + (asked ? "true" : "false") + ",\"powered_off\":" +
+               (nds_powered_off() ? "true" : "false") + ",\"stopped\":" + (nds_platform_stopped() ? "true" : "false") + "}";
+    }
+#endif
 
     if (cmd == "ping") return "{\"pong\":true}";
+    if(cmd=="whole_assets") {
+#if defined(NDS_WHOLE_ASSETS)
+        return nds_assets::json();
+#else
+        return "{\"available\":false}";
+#endif
+    }
+    if (cmd == "frontend_pause") {
+        if (!g_play_mode)
+            return "{\"error\":\"frontend pause requires interactive play mode\"}";
+        const bool paused = json_bool(line, "paused", nds_frontend_paused());
+        if (!nds_frontend_set_paused(paused))
+            return "{\"error\":\"frontend is not active\"}";
+        return std::string("{\"ok\":true,\"paused\":") +
+            (nds_frontend_paused() ? "true}" : "false}");
+    }
+    if (cmd == "lid") {
+        nds_set_lid_closed(json_bool(line, "closed", nds_lid_closed()));
+        return std::string("{\"ok\":true,\"closed\":") +
+            (nds_lid_closed() ? "true}" : "false}");
+    }
+    if (cmd == "offline_arm7") {
+#if defined(NDS_OFFLINE_ARM7)
+        return std::string("{\"available\":true,\"selected\":")+
+            (nds_offline_arm7_selected()?"true":"false")+
+            ",\"active\":"+(nds_offline_arm7_active()?"true":"false")+
+            ",\"reset_pending\":"+(nds_offline_arm7_reset_pending()?"true":"false")+
+            ",\"takeover_status\":\""+json_escape(scheduler_offline_takeover_status())+"\""+
+            ",\"sound\":"+nds_offline_sound_json()+"}";
+#else
+        return "{\"available\":false,\"selected\":false,\"active\":false}";
+#endif
+    }
 
     if (cmd == "reset") {
         if (!g_reset_fn) return "{\"error\":\"reset unsupported\"}";
@@ -500,17 +575,37 @@ std::string handle(const std::string& line) {
     }
 
     if (cmd == "state_save" || cmd == "state_load") {
-        if (g_play_mode)
-            return "{\"error\":\"debug savestates require headless serve mode\"}";
+        if (g_play_mode && (!nds_frontend_owner_review_enabled() ||
+                            !nds_frontend_owner_review_paused()))
+            return "{\"ok\":false,\"error\":\"snapshot requires owner review pause\",\"code\":\"review_pause_required\"}";
+        std::string network_error;
+        if (!nds_wifi_savestate_allowed(&network_error))
+            return "{\"ok\":false,\"code\":\"network_active\",\"error\":\"" + json_escape(network_error) + "\"}";
         const std::string path = json_str(line, "path");
         if (path.empty() || g_savestate_identity.rom_sha1.empty())
-            return "{\"error\":\"savestate needs a path and a loaded ROM\"}";
+            return "{\"ok\":false,\"code\":\"invalid_snapshot_request\",\"error\":\"savestate needs a path and a loaded ROM\"}";
+        nds_savestate_wait_for_pending_save();
         std::string error;
         const bool ok = cmd == "state_save"
             ? nds_savestate_save_core(path, g_savestate_identity, &error)
             : nds_savestate_load_core(path, g_savestate_identity, &error);
-        if (!ok) return "{\"error\":\"" + json_escape(error) + "\"}";
+        if (!ok) return "{\"ok\":false,\"code\":\"snapshot_failed\",\"error\":\"" + json_escape(error) + "\"}";
+        if (cmd == "state_load") nds_savestate_reset_host_history();
         return "{\"ok\":true}";
+    }
+    if (cmd == "owner_review") {
+        if (!g_play_mode || !nds_frontend_owner_review_enabled())
+            return "{\"ok\":false,\"code\":\"review_disabled\",\"error\":\"start interactive mode with NDS_OWNER_REVIEW=1\"}";
+        const std::string action = json_str(line, "action");
+        if (action != "pause" && action != "play" && action != "status")
+            return "{\"ok\":false,\"code\":\"invalid_action\",\"error\":\"owner_review action must be pause, play or status\"}";
+        std::string error;
+        if (action == "pause" && !nds_wifi_savestate_allowed(&error))
+            return "{\"ok\":false,\"code\":\"network_active\",\"error\":\"" + json_escape(error) + "\"}";
+        if (action != "status") nds_frontend_owner_review_pause(action == "pause");
+        return std::string("{\"ok\":true,\"paused\":") +
+            (nds_frontend_owner_review_paused() ? "true" : "false") +
+            ",\"frame\":" + std::to_string(nds_event_counts().vblank9) + "}";
     }
     if (cmd == "event_counts") return counts_json();
     if (cmd == "cartridge") {
@@ -550,13 +645,16 @@ std::string handle(const std::string& line) {
         std::snprintf(buf, sizeof(buf),
             "{\"tier3_entries9\":%llu,\"tier3_entries7\":%llu,"
             "\"tier3_insns9\":%llu,\"tier3_insns7\":%llu,"
-            "\"clean_ram_rejects9\":%llu,\"clean_ram_rejects7\":%llu}",
+            "\"clean_ram_rejects9\":%llu,\"clean_ram_rejects7\":%llu,"
+            "\"canonical_entries9\":%llu,\"canonical_entries7\":%llu}",
             (unsigned long long)s.entries[0],
             (unsigned long long)s.entries[1],
             (unsigned long long)s.instructions[0],
             (unsigned long long)s.instructions[1],
             (unsigned long long)s.clean_ram_rejects[0],
-            (unsigned long long)s.clean_ram_rejects[1]);
+            (unsigned long long)s.clean_ram_rejects[1],
+            (unsigned long long)s.canonical_entries[0],
+            (unsigned long long)s.canonical_entries[1]);
         return buf;
     }
     if (cmd == "force_tier3") {
@@ -733,13 +831,15 @@ std::string handle(const std::string& line) {
             "\"submission_index\":%u,\"vertex_count\":%u,"
             "\"attr\":%u,\"tex_param\":%u,\"tex_palette\":%u,"
             "\"min_x\":%d,\"max_x\":%d,\"min_y\":%d,\"max_y\":%d,"
-            "\"min_z\":%u,\"max_z\":%u}",
+            "\"min_z\":%u,\"max_z\":%u,"
+            "\"min_s\":%d,\"max_s\":%d,\"min_t\":%d,\"max_t\":%d}",
             nds_gpu3d_render_polygon_count(),
             static_cast<unsigned long long>(index),
             polygon.submission_index, polygon.vertex_count,
             polygon.attr, polygon.tex_param, polygon.tex_palette,
             polygon.min_x, polygon.max_x, polygon.min_y, polygon.max_y,
-            polygon.min_z, polygon.max_z);
+            polygon.min_z, polygon.max_z,
+            polygon.min_s, polygon.max_s, polygon.min_t, polygon.max_t);
         return result;
     }
     if (cmd == "gx_polygons") {
@@ -765,7 +865,11 @@ std::string handle(const std::string& line) {
                 ",\"min_y\":" + std::to_string(polygon.min_y) +
                 ",\"max_y\":" + std::to_string(polygon.max_y) +
                 ",\"min_z\":" + std::to_string(polygon.min_z) +
-                ",\"max_z\":" + std::to_string(polygon.max_z) + "}";
+                ",\"max_z\":" + std::to_string(polygon.max_z) +
+                ",\"min_s\":" + std::to_string(polygon.min_s) +
+                ",\"max_s\":" + std::to_string(polygon.max_s) +
+                ",\"min_t\":" + std::to_string(polygon.min_t) +
+                ",\"max_t\":" + std::to_string(polygon.max_t) + "}";
         }
         result += "]}";
         return result;
@@ -1158,6 +1262,35 @@ std::string handle(const std::string& line) {
     }
     if (cmd == "io_state") return io_state_json();
     if (cmd == "scheduler_state") return scheduler_state_json();
+    if (cmd == "frontend_pacing") {
+        NdsFrontendPacingStats s{};
+        nds_frontend_pacing_stats(&s, json_bool(line, "reset", false));
+        std::string out = "{\"armed\":" + std::to_string(s.armed ? 1 : 0) +
+            ",\"frequency\":" + std::to_string(s.frequency) +
+            ",\"samples\":" + std::to_string(s.samples) +
+            ",\"max_interval_ticks\":" + std::to_string(s.max_interval_ticks) +
+            ",\"max_emu_ticks\":" + std::to_string(s.max_emu_ticks) +
+            ",\"max_present_ticks\":" + std::to_string(s.max_present_ticks) +
+            ",\"work_over_budget\":" + std::to_string(s.work_over_budget) +
+            ",\"interval_buckets\":[";
+        for (unsigned i = 0; i < 6; ++i) {
+            if (i) out += ",";
+            out += std::to_string(s.interval_buckets[i]);
+        }
+        out += "],\"histogram_bin_us\":250,\"histogram_overflow_us\":64000,\"work_samples\":" +
+            std::to_string(s.work_samples) + ",\"work_at_most_13300us\":" +
+            std::to_string(s.work_at_most_13300us);
+        for (unsigned type = 0; type < 2; ++type) {
+            out += type ? ",\"interval_histogram\":[" : ",\"work_histogram\":[";
+            const auto* bins = type ? s.interval_histogram : s.work_histogram;
+            for (unsigned i = 0; i < 257; ++i) {
+                if (i) out += ",";
+                out += std::to_string(bins[i]);
+            }
+            out += "]";
+        }
+        return out + "}";
+    }
     if (cmd == "frontend_stats") {
         // Cumulative frontend counters; sample twice and diff for fps /
         // phase shares over the window. active=0 → headless (all zeros).
@@ -1178,47 +1311,15 @@ std::string handle(const std::string& line) {
                ",\"real_presents\":" + std::to_string(s.real_presents) +
                ",\"synthetic_presents\":" +
                std::to_string(s.synthetic_presents) +
-               ",\"perf_governor_stage\":" +
-               std::to_string(s.perf_governor_stage) +
-               ",\"perf_governor_over_frames\":" +
-               std::to_string(s.perf_governor_over_frames) +
-               ",\"perf_governor_under_frames\":" +
-               std::to_string(s.perf_governor_under_frames) +
-               ",\"perf_governor_held\":" +
-               std::to_string(s.perf_governor_held) +
-               ",\"perf_governor_apply_failed\":" +
-               std::to_string(s.perf_governor_apply_failed) +
-               ",\"perf_governor_transitions\":" +
-               std::to_string(s.perf_governor_transitions) + "}";
-    }
-    if (cmd == "governor_history") {
-        // Retroactive query over the always-on transition ring: every stage
-        // change since the run started (up to the ring capacity) with no
-        // arming step and no dependency on the performance log.
-        std::array<NdsPerfGovernorTransition,
-                   kNdsPerfGovernorHistoryCapacity> entries{};
-        const uint32_t count = nds_perf_governor_history(
-            entries.data(), kNdsPerfGovernorHistoryCapacity);
-        std::string out = "{\"total\":" +
-            std::to_string(nds_perf_governor_history_total()) +
-            ",\"capacity\":" +
-            std::to_string(kNdsPerfGovernorHistoryCapacity) +
-            ",\"transitions\":[";
-        for (uint32_t i = 0; i < count; ++i) {
-            const NdsPerfGovernorTransition& e = entries[i];
-            if (i) out += ",";
-            out += "{\"frame\":" + std::to_string(e.frame_index) +
-                   ",\"ts_ms\":" + std::to_string(e.ts_ms) +
-                   ",\"from_stage\":" + std::to_string(e.from_stage) +
-                   ",\"to_stage\":" + std::to_string(e.to_stage) +
-                   ",\"reason\":\"" +
-                   nds_perf_governor_reason_name(e.reason) + "\"" +
-                   ",\"held\":" + std::to_string(e.stage2_held ? 1 : 0) +
-                   ",\"apply_failed\":" +
-                   std::to_string(e.apply_failed ? 1 : 0) + "}";
-        }
-        out += "]}";
-        return out;
+               ",\"cpu_render_handoff\":" + std::to_string(s.cpu_render_handoff) +
+               ",\"cpu_frames_produced\":" + std::to_string(s.cpu_frames_produced) +
+               ",\"presented_job\":" + std::to_string(s.presented_job) +
+               ",\"presented_system_timestamp\":" + std::to_string(s.presented_system_timestamp) +
+               ",\"cpu_worker_cycles\":" + std::to_string(s.cpu_worker_cycles) +
+               ",\"cpu_main_requests\":" + std::to_string(s.cpu_main_requests) +
+               ",\"cpu_overlap_ticks\":" + std::to_string(s.cpu_overlap_ticks) +
+               ",\"cpu_overlap_frames\":" + std::to_string(s.cpu_overlap_frames) +
+               ",\"cpu_prefix_cycles\":" + std::to_string(s.cpu_prefix_cycles) + "}";
     }
     if (cmd == "view_roll") {
         // {"cmd":"view_roll","quarters":1,"width":384,"skip":0}: host-only
@@ -1342,11 +1443,19 @@ std::string handle(const std::string& line) {
                ",\"site_applied\":[" +
                std::to_string(s.mph_adventure_wide_site_applied[0]) + "," +
                std::to_string(s.mph_adventure_wide_site_applied[1]) + "," +
-               std::to_string(s.mph_adventure_wide_site_applied[2]) + "]" +
+               std::to_string(s.mph_adventure_wide_site_applied[2]) + "," +
+               std::to_string(s.mph_adventure_wide_site_applied[3]) + "," +
+               std::to_string(s.mph_adventure_wide_site_applied[4]) + "]" +
                ",\"frames_active\":" +
                std::to_string(s.mph_adventure_wide_frames_active) +
                ",\"frames_inactive\":" +
-               std::to_string(s.mph_adventure_wide_frames_inactive) + "}";
+               std::to_string(s.mph_adventure_wide_frames_inactive) +
+               ",\"mkds_object_wide_enabled\":" +
+               std::to_string(s.mkds_object_wide_enabled ? 1 : 0) +
+               ",\"mkds_object_wide_active\":" +
+               std::to_string(s.mkds_object_wide_active ? 1 : 0) +
+               ",\"mkds_object_wide_applied\":" +
+               std::to_string(s.mkds_object_wide_applied) + "}";
     }
     if (cmd == "frontend_input_stats") {
         NdsFrontendInputDebugState s{};
@@ -1524,6 +1633,51 @@ std::string handle(const std::string& line) {
                ",\"frames\":" + std::to_string(stats.frames) + "}";
     }
     if (cmd == "hle_heat") return nds_hle_profile_json();
+    if (cmd == "gx_optimizations") {
+#if defined(NDS_GX_COMMAND_CACHE)
+        return std::string("{\"enabled\":true,\"cache\":") + nds_gpu3d_command_batch_json() + "}";
+#else
+        return "{\"enabled\":false}";
+#endif
+    }
+    if (cmd == "native_models") {
+#if defined(NDS_MKDS_MODEL_HLE)
+        return mkds_model::statistics_json();
+#else
+        return "{\"enabled\":false}";
+#endif
+    }
+    if (cmd == "mph_submit") {
+#if defined(NDS_MPH_SUBMIT_HLE)
+        const auto c = mph_submit::statistics();
+        return std::string("{\"implementation\":\"HLE\",\"profile\":\"mph-submit-hle-v3\",\"rom_supported\":") +
+            (c.rom_supported ? "true" : "false") +
+            ",\"setup_calls\":" + std::to_string(c.setup_calls) +
+            ",\"submit_calls\":" + std::to_string(c.submit_calls) +
+            ",\"chunks\":" + std::to_string(c.chunks) +
+            ",\"bytes\":" + std::to_string(c.bytes) +
+            ",\"waits\":" + std::to_string(c.waits) +
+            ",\"completions\":" + std::to_string(c.completions) +
+            ",\"dma_batches\":" + std::to_string(c.dma_batches) +
+            ",\"command_cache\":" + nds_gpu3d_command_batch_json() + "}";
+#else
+        return "{\"implementation\":\"LLE\"}";
+#endif
+    }
+    if (cmd == "survivor_frame") {
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+        return nds_survivor_host_json();
+#else
+        return "{\"enabled\":false}";
+#endif
+    }
+    if (cmd == "gpu3d_backend") {
+        return std::string("{\"compiled_accelerated_backend\":\"") +
+            nds_gpu3d_compiled_accelerated_backend() + "\",\"accelerated_active\":" +
+            std::to_string(nds_gpu3d_compute_output_texture() != 0) +
+            ",\"internal_scale\":" +
+            std::to_string(nds_gpu3d_internal_scale()) + "}";
+    }
     if (cmd == "mph_math") {
 #if defined(NDS_MPH_MATH_HLE)
         const auto counts = mph_hle::statistics();
@@ -1531,7 +1685,8 @@ std::string handle(const std::string& line) {
             (counts.rom_supported ? "true" : "false") +
             ",\"scale_add_calls\":" + std::to_string(counts.scale_add_calls) +
             ",\"cross_product_calls\":" + std::to_string(counts.cross_product_calls) +
-            ",\"transform_translate_calls\":" + std::to_string(counts.transform_translate_calls) + "}";
+            ",\"transform_translate_calls\":" + std::to_string(counts.transform_translate_calls) +
+            ",\"matrix_concat_calls\":" + std::to_string(counts.matrix_concat_calls) + "}";
 #else
         return "{\"implementation\":\"LLE\"}";
 #endif
@@ -1544,7 +1699,20 @@ std::string handle(const std::string& line) {
             ",\"group_mask\":" + std::to_string(c.group_mask) +
             ",\"scale_add\":" + std::to_string(c.scale_add) +
             ",\"cross_product\":" + std::to_string(c.cross_product) +
-            ",\"transform_translate\":" + std::to_string(c.transform_translate) + "}";
+            ",\"transform_translate\":" + std::to_string(c.transform_translate) +
+            ",\"matrix_concat\":" + std::to_string(c.matrix_concat) +
+#if defined(NDS_MKDS_STREAM_HLE)
+            ",\"stream_calls\":" + std::to_string(mkds_stream::statistics().calls) +
+            ",\"stream_batches\":" + std::to_string(mkds_stream::statistics().batches) +
+            ",\"stream_bytes\":" + std::to_string(mkds_stream::statistics().bytes) +
+            ",\"stream_declines\":" + std::to_string(mkds_stream::statistics().declines) +
+#endif
+#if defined(NDS_MKDS_PIO_HLE)
+            ",\"pio_calls\":" + std::to_string(mkds_card_pio::statistics().calls) +
+            ",\"pio_words\":" + std::to_string(mkds_card_pio::statistics().words) +
+            ",\"pio_declines\":" + std::to_string(mkds_card_pio::statistics().declines) +
+#endif
+            "}";
 #else
         return "{\"implementation\":\"LLE\"}";
 #endif
@@ -1606,6 +1774,30 @@ std::string handle(const std::string& line) {
     // is it costing? Asked before trusting a table, and the answer carries the
     // observer's own measured overhead.
     if (cmd == "hostprof_status") return nds_hostprof_status_json();
+    if (cmd == "headroom") return nds_headroom_json(json_bool(line,"records",false));
+    if (cmd == "native_invalidations") return nds_arm9_native_invalidations_json();
+    if (cmd == "arm9_native_compilations") return nds_arm9_native_compilation_json(json_bool(line,"reset",false));
+    if (cmd == "arm9_native_prepare") {
+        nds_arm9_native_prepare_idle(static_cast<uint32_t>(std::min<uint64_t>(json_u64(line,"budget_us",0),500000)));
+        return nds_arm9_native_preparation_json();
+    }
+    if (cmd == "arm9_native" || cmd == "arm9_native_census") {
+#if defined(NDS_ARM9_DYNARMIC)
+        if(cmd=="arm9_native_census")
+            nds_arm9_native_census(json_bool(line,"on",false),json_bool(line,"reset",false));
+        return nds_arm9_native_json();
+#else
+        return "{\"available\":false}";
+#endif
+    }
+    if (cmd == "execution_model") {
+        return std::string("{\"ok\":true,\"model\":\"") +
+            nds_execution_model_identity() + "\",\"native_regions\":" +
+            std::to_string(g_nds_region_entries) + ",\"reference_steps\":" +
+            std::to_string(g_nds_region_reference_steps) +
+            nds_region_diagnostic_fields() +
+            ",\"live_wiimmfi_verified\":false}";
+    }
     // Write the ring for a window plus the module map (base/size/path of the
     // exe and every loaded module, shard DLLs included) so the RVAs can be
     // symbolized offline. Forward slashes in the path: the request parser is a
@@ -1719,6 +1911,8 @@ std::string handle(const std::string& line) {
                std::to_string(gpu.direct_overlay_ns) +
                ",\"direct_frames\":" +
                std::to_string(gpu.direct_frames) +
+               ",\"window_direct_unsupported_lines\":" +
+               std::to_string(gpu.window_direct_unsupported_lines) +
                ",\"direct_class_frames\":" + direct_class_frames +
                ",\"adaptive_fallback_frames\":" +
                adaptive_fallback_frames +
@@ -1763,6 +1957,8 @@ std::string handle(const std::string& line) {
                "},\"sched\":{\"sampled_rounds\":" +
                std::to_string(sched.sampled_rounds) +
                ",\"rounds\":" + std::to_string(sched.rounds) +
+               ",\"arm7_wakes\":" + std::to_string(sched.arm7_wakes) +
+               ",\"offline_rounds\":" + std::to_string(sched.offline_rounds) +
                ",\"sampled_round_ns\":" + std::to_string(sched.sampled_round_ns) +
                ",\"next_event_ns\":" + std::to_string(sched.next_event_ns) +
                ",\"arm9_ns\":" + std::to_string(sched.arm9_ns) +
@@ -1777,13 +1973,45 @@ std::string handle(const std::string& line) {
                ",\"switches\":" + std::to_string(sched.switches) +
                ",\"crs_words\":" + std::to_string(sched.crs_words) + "}}";
     }
+    if (cmd == "capture_snapshot") {
+        uint64_t texture = 0, palette = 0;
+        const bool available = nds_gpu3d_capture_copy_counts(&texture, &palette);
+        return std::string("{\"available\":") + (available ? "true" : "false") +
+            ",\"texture_bytes_copied\":" + std::to_string(texture) +
+            ",\"palette_bytes_copied\":" + std::to_string(palette) + "}";
+    }
+    if (cmd == "performance_policy") {
+#if defined(NDS_LEAN_DIAGNOSTICS)
+        constexpr bool lean = true;
+#else
+        constexpr bool lean = false;
+#endif
+        constexpr bool periodic = false;
+#if defined(NDS_CAPTURE_VIEW_REUSE)
+        constexpr bool capture_reuse = true;
+#else
+        constexpr bool capture_reuse = false;
+#endif
+        return std::string("{\"lean_diagnostics\":") + (lean ? "true" : "false") +
+            ",\"periodic_deadline_cache\":" + (periodic ? "true" : "false") +
+            ",\"capture_view_reuse\":" + (capture_reuse ? "true" : "false") +
+            ",\"tier3_canonical_state\":" + (tier3_canonical_state_enabled() ? "true" : "false") +
+            ",\"instruction_hook_armed\":" + std::to_string(g_insn_hook_armed) +
+            ",\"deep_trace\":" + std::to_string(g_runtime_deep_trace) +
+            ",\"pc_sampling\":" + (nds_pc_detail::g_enabled ? "true" : "false") +
+            ",\"host_sampler\":" + (nds_hostprof_running() ? "true" : "false") +
+            ",\"dispatch_modulus\":" + std::to_string(nds_dispatch_timing_modulus()) +
+            ",\"emu_modulus\":" + std::to_string(nds_emu_modulus()) + "}";
+    }
     if (cmd == "deep_trace") {
-        // Live toggle for the per-access payload policy (bus ring, mem_r/w
-        // events, per-insn register images + the B3 inline bus fast path,
-        // which engages while this is off). Play mode has a query surface,
-        // so the payloads are armable on demand.
-        runtime_set_deep_trace(
-            static_cast<uint32_t>(json_u64(line, "on", 1)));
+#if defined(NDS_DEEP_TRACE_SWITCH)
+        // {"on":0|1} switches the per-access payloads; without it, a query.
+        if (line.find("\"on\"") != std::string::npos)
+            runtime_set_deep_trace(static_cast<uint32_t>(json_u64(line, "on", 1)));
+#else
+        // Query only: development rings are already recording. A request
+        // cannot arm player diagnostics or disable development evidence.
+#endif
         return "{\"deep_trace\":" + std::to_string(g_runtime_deep_trace) + "}";
     }
     if (cmd == "sched_state") {
@@ -1809,7 +2037,7 @@ std::string handle(const std::string& line) {
     // fight the frame loop. Query the always-on rings / event_counts and
     // sample twice instead.
     if (g_play_mode && (cmd == "run_to_pc" || cmd == "run_to_event" ||
-                        cmd == "run_cycles" || cmd == "run_rounds"))
+                        cmd == "run_cycles" || cmd == "run_rounds" || cmd == "run_vblanks"))
         return "{\"error\":\"" + cmd + " unavailable in play mode: the "
                "frontend owns execution; query rings/event_counts and sample "
                "twice\"}";
@@ -1866,6 +2094,7 @@ std::string handle(const std::string& line) {
         // the next round boundary. The loop condition (checked each round)
         // guarantees we exit once the target is reached.
         nds_event_break_arm(ev.c_str(), target);
+        const bool instruction_hook = g_insn_hook_armed != 0u;
         uint64_t rounds = 0;
         // Long firmware-menu waits eventually exceed the original fixed 5M
         // scheduler-round ceiling even though both CPUs and devices are still
@@ -1916,6 +2145,7 @@ std::string handle(const std::string& line) {
         bool reached = nds_event_value(ev.c_str()) >= target;
         bool exhausted = !reached && !stalled && rounds >= max_rounds;
         return std::string("{\"reached\":") + (reached ? "true" : "false") +
+            ",\"instruction_hook\":" + (instruction_hook ? "true" : "false") +
             ",\"stalled\":" + (stalled ? "true" : "false") +
             ",\"terminal\":" + (terminal ? "true" : "false") +
             ",\"reason9\":\"" + scheduler_cpu_halt_reason(0) + "\"" +
@@ -1946,6 +2176,24 @@ std::string handle(const std::string& line) {
         return buf;
     }
 
+    if (cmd == "run_vblanks") {
+        // HLE replaces instructions, so compare equal simulated frames without
+        // arming the per-instruction event hook used by run_to_event.
+        const uint64_t frames = json_u64(line, "count", 0);
+        if (!frames || frames > 6000u) return "{\"error\":\"count must be 1..6000\"}";
+        const uint64_t first = nds_event_counts().vblank9;
+        uint64_t rounds = 0;
+        while (nds_event_counts().vblank9 - first < frames && rounds < 100000000u &&
+               !scheduler_cpu_terminal_halted(0) && !scheduler_cpu_terminal_halted(1)) {
+            scheduler_run_round();
+            ++rounds;
+        }
+        return std::string("{\"rounds\":") + std::to_string(rounds) +
+            ",\"vblanks\":" + std::to_string(nds_event_counts().vblank9 - first) +
+            ",\"terminal\":" +
+            ((scheduler_cpu_terminal_halted(0) || scheduler_cpu_terminal_halted(1)) ? "true" : "false") +
+            ",\"counts\":" + counts_json() + "}";
+    }
     if (cmd == "run_rounds") {
         uint64_t count = json_u64(line, "count", 0);
         constexpr uint64_t kMaxRounds = 5000000;
@@ -1962,6 +2210,86 @@ std::string handle(const std::string& line) {
         return buf;
     }
 
+    // Always-on palette change ring (vram.cpp): query retained history from a
+    // sequence number; nothing is armed. Each event is
+    // [seq, frame, line, halfword index, old BGR555, new BGR555].
+    if (cmd == "palette_changes") {
+        const uint64_t from = json_u64(line, "from", 0);
+        uint32_t max = static_cast<uint32_t>(json_u64(line, "count", 1024));
+        if (max > 8192u) max = 8192u;
+        std::vector<NdsPaletteChange> ev(max);
+        const uint32_t got = nds_vram_palette_changes(from, max, ev.data());
+        const uint64_t total = nds_vram_palette_change_total();
+        const uint64_t oldest = total > NDS_PALETTE_CHANGE_RING
+            ? total - NDS_PALETTE_CHANGE_RING : 0u;
+        std::string out = "{\"total\":" + std::to_string(total) +
+            ",\"oldest\":" + std::to_string(oldest) +
+            ",\"frame\":" + std::to_string(nds_io_display_frame()) +
+            ",\"events\":[";
+        for (uint32_t i = 0; i < got; ++i) {
+            char b[96];
+            std::snprintf(b, sizeof(b), "%s[%llu,%llu,%u,%u,%u,%u]",
+                i ? "," : "", (unsigned long long)ev[i].seq,
+                (unsigned long long)ev[i].frame, ev[i].line, ev[i].index,
+                ev[i].old_value, ev[i].new_value);
+            out += b;
+        }
+        out += "]}";
+        return out;
+    }
+    // Always-on 2D register change ring (gpu2d.cpp). Each event is
+    // [seq, frame, line, engine, offset, width, value].
+    if (cmd == "gpu2d_reg_changes") {
+        const uint64_t from = json_u64(line, "from", 0);
+        uint32_t max = static_cast<uint32_t>(json_u64(line, "count", 1024));
+        if (max > 8192u) max = 8192u;
+        std::vector<NdsGpu2dRegChange> ev(max);
+        const uint32_t got = nds_gpu2d_reg_changes(from, max, ev.data());
+        const uint64_t total = nds_gpu2d_reg_change_total();
+        const uint64_t oldest = total > NDS_GPU2D_REG_CHANGE_RING
+            ? total - NDS_GPU2D_REG_CHANGE_RING : 0u;
+        std::string out = "{\"total\":" + std::to_string(total) +
+            ",\"oldest\":" + std::to_string(oldest) +
+            ",\"frame\":" + std::to_string(nds_io_display_frame()) +
+            ",\"events\":[";
+        for (uint32_t i = 0; i < got; ++i) {
+            char b[112];
+            std::snprintf(b, sizeof(b), "%s[%llu,%llu,%u,%u,%u,%u,%u]",
+                i ? "," : "", (unsigned long long)ev[i].seq,
+                (unsigned long long)ev[i].frame, ev[i].line, ev[i].engine,
+                ev[i].offset, ev[i].width, ev[i].value);
+            out += b;
+        }
+        out += "]}";
+        return out;
+    }
+    // Live 2D engine register latch (both units), for attributing what the
+    // compositor samples: DISPCNT, BGCNT, scroll, windows, blend, brightness.
+    if (cmd == "gpu2d_state") {
+        NdsGpu2dSaveState s{};
+        if (!gpu2d_savestate_export(&s))
+            return "{\"error\":\"gpu2d state unavailable\"}";
+        std::string out = "{\"frame\":" +
+            std::to_string(nds_io_display_frame()) + ",\"units\":[";
+        for (int e = 0; e < 2; ++e) {
+            const NdsGpu2dUnitSaveState& u = s.unit[e];
+            char b[512];
+            std::snprintf(b, sizeof(b),
+                "%s{\"dispcnt\":%u,\"bgcnt\":[%u,%u,%u,%u],"
+                "\"bgx\":[%u,%u,%u,%u],\"bgy\":[%u,%u,%u,%u],"
+                "\"win\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u],"
+                "\"bldcnt\":%u,\"bldalpha\":%u,\"master_bright\":%u}",
+                e ? "," : "", u.dispcnt, u.bgcnt[0], u.bgcnt[1], u.bgcnt[2],
+                u.bgcnt[3], u.bgx[0], u.bgx[1], u.bgx[2], u.bgx[3], u.bgy[0],
+                u.bgy[1], u.bgy[2], u.bgy[3], u.win[0], u.win[1], u.win[2],
+                u.win[3], u.win[4], u.win[5], u.win[6], u.win[7], u.win[8],
+                u.win[9], u.win[10], u.win[11], u.bldcnt, u.bldalpha,
+                u.master_bright);
+            out += b;
+        }
+        out += "]}";
+        return out;
+    }
     if (cmd == "read_region") {
         BusRegion reg{};
         if (!bus_get_region(json_str(line, "region").c_str(), &reg))
@@ -2091,6 +2419,32 @@ std::string handle(const std::string& line) {
         return out;
     }
 
+    if (cmd == "presented_framebuffer") {
+        std::vector<uint32_t> pixels;
+        unsigned width = 0, height = 0;
+        const std::string surface = json_str(line, "surface", "game");
+        if (surface == "menu") {
+            if (!nds_frontend_read_runtime_menu(pixels, &width, &height))
+                return "{\"error\":\"no rendered runtime menu on this thread\"}";
+        } else {
+            if (surface != "game") return "{\"error\":\"unknown presentation surface\"}";
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+            if (!nds_compute_host_read_presented(pixels, width, height))
+                return "{\"error\":\"no readable visible compute presentation\"}";
+#else
+            return "{\"error\":\"compute presentation not compiled\"}";
+#endif
+        }
+        std::string rgb;
+        rgb.reserve(pixels.size() * 6);
+        for (uint32_t p : pixels) {
+            const uint8_t c[3] = {static_cast<uint8_t>(p >> 16),
+                static_cast<uint8_t>(p >> 8), static_cast<uint8_t>(p)};
+            append_hex(rgb, c, sizeof(c));
+        }
+        return "{\"w\":" + std::to_string(width) + ",\"h\":" +
+            std::to_string(height) + ",\"rgb\":\"" + rgb + "\"}";
+    }
     if (cmd == "framebuffer") {
         const std::string engine = json_str(line, "engine", "A");
         const int screen = (engine == "B" || engine == "b") ? 1 : 0;
@@ -2124,10 +2478,6 @@ std::string handle(const std::string& line) {
         nds_set_key_mask(static_cast<uint32_t>(json_u64(line, "mask", 0x3FFu)));
         return "{\"ok\":true}";
     }
-    if (cmd == "lid") {
-        nds_set_lid_closed(json_bool(line, "closed", true));
-        return "{\"ok\":true}";
-    }
     if (cmd == "mic") {
         nds_mic_set_blow(json_bool(line, "blow", true));
         return "{\"ok\":true}";
@@ -2140,16 +2490,6 @@ std::string handle(const std::string& line) {
     return "{\"error\":\"unknown cmd\"}";
 }
 
-bool send_all(socket_t s, const char* data, size_t len) {
-    while (len > 0) {
-        int n = send(s, data, (int)len, 0);
-        if (n <= 0) return false;
-        data += n;
-        len -= (size_t)n;
-    }
-    return true;
-}
-
 }  // namespace
 
 void debug_set_reset_fn(std::function<void()> fn) { g_reset_fn = std::move(fn); }
@@ -2158,182 +2498,102 @@ void debug_set_savestate_identity(const std::string& build_id,
     g_savestate_identity = {build_id, rom_sha1};
 }
 
+namespace {
+constexpr size_t kDebugLineLimit = 16u * 1024u * 1024u;
+constexpr size_t kDebugResponseLimit = 64u * 1024u * 1024u;
+void debug_framing_error(void*, DiagServer* server, const char* reason) {
+    if (g_transport_closing.load(std::memory_order_relaxed)) return;
+    const std::string response = "{\"error\":\"" + json_escape(reason) + "\"}";
+    diag_server_reply(server, response.c_str());
+}
+DiagServer* debug_server_create(uint16_t port, DiagCommand dispatch) {
+    if (!NDS_DIAGNOSTIC_RINGS && !NDS_REVIEW_INTERFACE) return nullptr;
+    DiagServer* server = diag_server_create(port);
+    if (!server) return nullptr;
+    if (!diag_server_protocol(server, kDebugLineLimit, kDebugResponseLimit,
+                              debug_framing_error, nullptr) ||
+        !diag_server_raw_handler(server, dispatch, nullptr)) {
+        diag_server_destroy(server);
+        return nullptr;
+    }
+    return server;
+}
+bool g_serve_failed = false;
+void serve_dispatch(void*, DiagServer* server, const char* line) {
+    if (g_transport_closing.load(std::memory_order_relaxed)) return;
+    const std::string response = handle(line);
+    diag_server_reply(server, response.c_str());
+    g_serve_failed = nds_gpu3d_compute_runtime_failed();
+    if (g_serve_failed) g_transport_closing.store(true, std::memory_order_relaxed);
+}
+} // namespace
+
 void debug_serve(uint16_t port) {
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        std::fprintf(stderr, "[debug] WSAStartup failed\n");
-        return;
-    }
-#endif
-
-    socket_t listener = socket(AF_INET, SOCK_STREAM, 0);
-    if (listener == INVALID_SOCKET) {
-        std::fprintf(stderr, "[debug] socket() failed\n");
-        return;
-    }
-    int yes = 1;
-    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof(yes));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(listener, (sockaddr*)&addr, sizeof(addr)) != 0) {
-        std::fprintf(stderr, "[debug] bind() failed on port %u\n", port);
-        return;
-    }
-    if (listen(listener, 1) != 0) {
-        std::fprintf(stderr, "[debug] listen() failed\n");
+    g_transport_closing.store(false, std::memory_order_relaxed);
+    DiagServer* server = debug_server_create(port, serve_dispatch);
+    if (!server) {
+        std::fprintf(stderr, "[debug] listen failed on port %u\n", port);
         return;
     }
     std::fprintf(stderr, "[debug] listening on 127.0.0.1:%u\n", port);
-
-    bool fatal_backend_failure = false;
-    while (!fatal_backend_failure) {
-        socket_t client = accept(listener, nullptr, nullptr);
-        if (client == INVALID_SOCKET) continue;
-
-        std::string buf;
-        char chunk[65536];
-        bool open = true;
-        while (open) {
-            int n = recv(client, chunk, sizeof(chunk), 0);
-            if (n <= 0) break;
-            buf.append(chunk, (size_t)n);
-            size_t nl;
-            while ((nl = buf.find('\n')) != std::string::npos) {
-                std::string req = buf.substr(0, nl);
-                buf.erase(0, nl + 1);
-                std::string resp = handle(req);
-                const bool request_failed =
-                    nds_gpu3d_compute_runtime_failed();
-                resp.push_back('\n');
-                if (!send_all(client, resp.data(), resp.size())) {
-                    fatal_backend_failure = request_failed;
-                    open = false;
-                    break;
-                }
-                // Preserve the response that observed the terminal failure,
-                // then unwind serve mode so forced-compute automation receives
-                // a nonzero process status from main.
-                if (request_failed) {
-                    fatal_backend_failure = true;
-                    open = false;
-                    break;
-                }
-            }
-        }
-        CLOSESOCK(client);
+    g_serve_failed = false;
+    while (diag_server_poll(server)) {
+        if (g_serve_failed && !diag_server_pending_output(server)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    CLOSESOCK(listener);
-#ifdef _WIN32
-    WSACleanup();
-#endif
+    diag_server_destroy(server);
 }
 
-// ── Play-mode pump (psxrecomp handoff model) ────────────────────────────
-// A dedicated I/O thread owns accept/recv/send on the same line-JSON
-// protocol; each complete request line is handed to the frontend thread,
-// which executes it inside debug_pump() between frames — the emu state is
-// only ever touched by its owning thread, so no emulator locking exists.
-// The mutex/condvar below protect ONLY the request/response handoff pair.
-
+// The shared server owns transport/framing; guest requests still execute only
+// at the frontend's between-frame safe point. Ping remains an I/O fast path.
 namespace {
-
 enum class PumpIo { Idle, Req, Resp };
 std::thread g_pump_thread;
 std::mutex g_pump_mutex;
 std::condition_variable g_pump_resp_cv;
 PumpIo g_pump_state = PumpIo::Idle;
-std::string g_pump_req;
-std::string g_pump_resp;
+std::string g_pump_req, g_pump_resp;
 std::atomic<bool> g_pump_shutdown{false};
-socket_t g_pump_listener = INVALID_SOCKET;
-std::atomic<socket_t> g_pump_client{INVALID_SOCKET};
+DiagServer* g_pump_server = nullptr;
 
+void pump_dispatch(void*, DiagServer* server, const char* line) {
+    if (g_transport_closing.load(std::memory_order_relaxed) ||
+        g_pump_shutdown.load(std::memory_order_relaxed)) return;
+    if (json_str(line, "cmd") == "ping") {
+        diag_server_reply(server, "{\"pong\":true}");
+        return;
+    }
+    std::unique_lock<std::mutex> lock(g_pump_mutex);
+    g_pump_req = line;
+    g_pump_state = PumpIo::Req;
+    g_pump_resp_cv.wait(lock, [] {
+        return g_pump_state == PumpIo::Resp ||
+               g_pump_shutdown.load(std::memory_order_relaxed);
+    });
+    if (g_pump_state == PumpIo::Resp)
+        diag_server_reply(server, g_pump_resp.c_str());
+    g_pump_state = PumpIo::Idle;
+}
 void pump_io_thread() {
-    while (!g_pump_shutdown.load(std::memory_order_relaxed)) {
-        socket_t client = accept(g_pump_listener, nullptr, nullptr);
-        if (client == INVALID_SOCKET) {
-            if (g_pump_shutdown.load(std::memory_order_relaxed)) break;
-            continue;
-        }
-        g_pump_client.store(client, std::memory_order_relaxed);
-        std::string buf;
-        char chunk[65536];
-        bool open = true;
-        while (open && !g_pump_shutdown.load(std::memory_order_relaxed)) {
-            int n = recv(client, chunk, sizeof(chunk), 0);
-            if (n <= 0) break;
-            buf.append(chunk, (size_t)n);
-            size_t nl;
-            while ((nl = buf.find('\n')) != std::string::npos) {
-                std::string req = buf.substr(0, nl);
-                buf.erase(0, nl + 1);
-                std::string resp;
-                if (json_str(req, "cmd") == "ping") {
-                    // Liveness fast path answered on the I/O thread: ping
-                    // works even while the frontend thread is buried in a
-                    // slow frame (freeze diagnosis).
-                    resp = "{\"pong\":true}";
-                } else {
-                    std::unique_lock<std::mutex> lock(g_pump_mutex);
-                    g_pump_req = req;
-                    g_pump_state = PumpIo::Req;
-                    if (g_pump_resp_cv.wait_for(
-                            lock, std::chrono::seconds(30),
-                            [] { return g_pump_state == PumpIo::Resp; })) {
-                        resp = g_pump_resp;
-                    } else {
-                        resp = "{\"error\":\"frontend busy or frozen\"}";
-                    }
-                    g_pump_state = PumpIo::Idle;
-                }
-                resp.push_back('\n');
-                if (!send_all(client, resp.data(), resp.size())) {
-                    open = false;
-                    break;
-                }
-            }
-        }
-        // Exchange-then-close so shutdown and this thread never both close
-        // the same handle.
-        const socket_t mine =
-            g_pump_client.exchange(INVALID_SOCKET, std::memory_order_relaxed);
-        if (mine != INVALID_SOCKET) CLOSESOCK(mine);
+    while (!g_pump_shutdown.load(std::memory_order_relaxed) &&
+           diag_server_poll(g_pump_server))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    // Shutdown callbacks are gated; drain only already-produced replies. A
+    // disconnected peer clears the shared stream's pending bytes on poll.
+    while (diag_server_connected(g_pump_server) &&
+           diag_server_pending_output(g_pump_server)) {
+        if (!diag_server_poll(g_pump_server)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
-
-}  // namespace
+} // namespace
 
 bool debug_pump_start(uint16_t port) {
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        std::fprintf(stderr, "[debug] WSAStartup failed\n");
-        return false;
-    }
-#endif
-    g_pump_listener = socket(AF_INET, SOCK_STREAM, 0);
-    if (g_pump_listener == INVALID_SOCKET) {
-        std::fprintf(stderr, "[debug] socket() failed\n");
-        return false;
-    }
-    int yes = 1;
-    setsockopt(g_pump_listener, SOL_SOCKET, SO_REUSEADDR,
-               (const char*)&yes, sizeof(yes));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(g_pump_listener, (sockaddr*)&addr, sizeof(addr)) != 0 ||
-        listen(g_pump_listener, 1) != 0) {
-        std::fprintf(stderr,
-                     "[debug] play-mode surface unavailable (port %u busy)\n",
-                     port);
-        CLOSESOCK(g_pump_listener);
-        g_pump_listener = INVALID_SOCKET;
+    if (!NDS_DIAGNOSTIC_RINGS && !NDS_REVIEW_INTERFACE) return false;
+    g_transport_closing.store(false, std::memory_order_relaxed);
+    g_pump_server = debug_server_create(port, pump_dispatch);
+    if (!g_pump_server) {
+        std::fprintf(stderr, "[debug] play-mode surface unavailable on port %u\n", port);
         return false;
     }
     g_play_mode = true;
@@ -2344,55 +2604,45 @@ bool debug_pump_start(uint16_t port) {
 }
 
 void debug_pump() {
-    if (g_pump_listener == INVALID_SOCKET) return;
+#if defined(NDS_OFFLINE_ARM7)
+    // Frontend calls this between completed CPU frames, also without a TCP
+    // listener. Reuse the full boot transaction rather than resetting IO alone.
+    if (nds_offline_arm7_reset_pending() && g_reset_fn) {
+        nds_savestate_wait_for_pending_save();
+        g_reset_fn();
+    }
+#endif
+#if defined(NDS_PLATFORM_EXTENSION)
+    if (nds_platform_restarting() && g_reset_fn) g_reset_fn();
+#endif
+    if (!g_pump_server) return;
     std::unique_lock<std::mutex> lock(g_pump_mutex, std::try_to_lock);
     if (!lock.owns_lock() || g_pump_state != PumpIo::Req) return;
     const std::string req = g_pump_req;
     lock.unlock();
-    std::string resp = handle(req);   // frontend thread: the safe point
+    std::string response = handle(req);
+    if (json_str(req, "cmd") == "frontend_exit" &&
+        json_u64(response, "requested", 0) == 1)
+        g_transport_closing.store(true, std::memory_order_relaxed);
     lock.lock();
-    g_pump_resp = std::move(resp);
+    g_pump_resp = std::move(response);
     g_pump_state = PumpIo::Resp;
     lock.unlock();
     g_pump_resp_cv.notify_one();
 }
 
 void debug_pump_stop() {
-    if (g_pump_listener == INVALID_SOCKET) return;
-    g_pump_shutdown.store(true, std::memory_order_relaxed);
-
-    // Closing a listening socket from another thread does not reliably wake a
-    // blocking accept() on every host. Connect a short-lived loopback client
-    // first so the I/O thread observes the shutdown flag and leaves accept.
-    sockaddr_in listener_addr{};
-    socklen_t listener_addr_len = sizeof(listener_addr);
-    if (getsockname(g_pump_listener,
-                    reinterpret_cast<sockaddr*>(&listener_addr),
-                    &listener_addr_len) == 0) {
-        socket_t wake = socket(AF_INET, SOCK_STREAM, 0);
-        if (wake != INVALID_SOCKET) {
-            connect(wake, reinterpret_cast<sockaddr*>(&listener_addr),
-                    sizeof(listener_addr));
-            CLOSESOCK(wake);
-        }
+    if (!g_pump_server) return;
+    g_transport_closing.store(true, std::memory_order_relaxed);
+    {
+        // The wait predicate and notification share the handoff mutex so
+        // shutdown cannot be lost between predicate inspection and waiting.
+        std::lock_guard<std::mutex> lock(g_pump_mutex);
+        g_pump_shutdown.store(true, std::memory_order_relaxed);
     }
-#ifdef _WIN32
-    shutdown(g_pump_listener, SD_BOTH);
-#else
-    shutdown(g_pump_listener, SHUT_RDWR);
-#endif
-    CLOSESOCK(g_pump_listener);
-    g_pump_listener = INVALID_SOCKET;
-    const socket_t client =
-        g_pump_client.exchange(INVALID_SOCKET, std::memory_order_relaxed);
-    if (client != INVALID_SOCKET) {
-#ifdef _WIN32
-        shutdown(client, SD_BOTH);
-#else
-        shutdown(client, SHUT_RDWR);
-#endif
-        CLOSESOCK(client);  // unblocks recv()
-    }
+    g_pump_resp_cv.notify_all();
     if (g_pump_thread.joinable()) g_pump_thread.join();
+    diag_server_destroy(g_pump_server);
+    g_pump_server = nullptr;
     g_play_mode = false;
 }
