@@ -268,7 +268,11 @@ bool nds_compute_host_start(SDL_Window* presentation_window)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
                         SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, presentation_window ? 1 : 0);
+    // Double-buffered even when nothing is ever swapped (the hidden compute
+    // window): for a single-buffered window NVIDIA's driver keeps a Direct3D
+    // 11 device and a presenting thread of its own, which crashed (a null fence
+    // in ID3D11DeviceContext4::Wait) when a display was disconnected.
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     g_window = presentation_window;
     g_visible = presentation_window != nullptr;
     if (!g_window) {
