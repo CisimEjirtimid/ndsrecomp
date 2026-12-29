@@ -73,6 +73,8 @@ void HostMenu::rebuild_entries() {
     }
     if (!achievements_.empty())
         entries_.push_back({Entry::Achievements, nullptr, "Achievements", {}});
+    if (!account_label_.empty())
+        entries_.push_back({Entry::Account, nullptr, account_label_, {}});
     entries_.insert(entries_.end(), sections.begin(), sections.end());
     if (!bindings_.empty()) entries_.push_back({Entry::Controls, nullptr, "Controls", {}});
     if (actions.size() > 1)
@@ -115,6 +117,17 @@ void HostMenu::set_achievements(std::vector<HostMenuAchievement> achievements) {
     const bool pages = achievements.empty() != achievements_.empty();
     achievements_ = std::move(achievements);
     if (pages && config_) refresh_entries();
+    dirty_ = true;
+}
+
+void HostMenu::set_account(const std::string& label, const std::string& status,
+                           std::vector<HostMenuAchievement> achievements) {
+    const bool pages = label != account_label_;
+    account_label_ = label;
+    account_status_ = status;
+    account_ = std::move(achievements);
+    if (pages && config_) refresh_entries();
+    row_ = std::clamp(row_, 0, std::max(0, rows_on_page() - 1));
     dirty_ = true;
 }
 
@@ -192,7 +205,7 @@ int HostMenu::rows_on_page() const {
     if (e.kind == Entry::Section) return static_cast<int>(e.rows.size());
     if (e.kind == Entry::Action) return 0;
     if (e.kind == Entry::Controls) return static_cast<int>(bindings_.size()) + 1;
-    if (e.kind == Entry::Achievements) return static_cast<int>(achievements_.size());
+    if (reading(e)) return static_cast<int>(achievements_of(e).size());
     return static_cast<int>(cards().size());
 }
 
@@ -291,7 +304,7 @@ void HostMenu::activate_row() {
     const Entry& e = entries_[entry_];
     if (e.kind == Entry::Section) step(e.rows[row_], 1, true);
     else if (e.kind == Entry::Controls) run_cell();
-    else if (e.kind != Entry::Achievements) run_card();
+    else if (!reading(e)) run_card();
 }
 
 void HostMenu::run_card() {
@@ -311,7 +324,7 @@ void HostMenu::run_card() {
 
 void HostMenu::remove() {
     if (!in_page_ || entries_[entry_].kind == Entry::Section ||
-        entries_[entry_].kind == Entry::Achievements)
+        reading(entries_[entry_]))
         return;
     if (entries_[entry_].kind == Entry::Controls) {
         if (row_ < static_cast<int>(bindings_.size()))
@@ -355,7 +368,7 @@ void HostMenu::keep_selection_visible() {
         if (line >= scroll_ + lines_shown_) scroll_ = line - lines_shown_ + 1;
         return;
     }
-    if (entries_[entry_].kind == Entry::Achievements) {
+    if (reading(entries_[entry_])) {
         scroll_ = std::clamp(scroll_, row_ - lines_shown_ + 1, row_);
         return;
     }
@@ -374,7 +387,7 @@ bool HostMenu::input(RecompRuntimeUiInput in, bool pressed, bool repeat) {
     dirty_ = true;
     const bool grid = card_page();
     const bool controls = entries_[entry_].kind == Entry::Controls;
-    const bool list = entries_[entry_].kind == Entry::Achievements;
+    const bool list = reading(entries_[entry_]);
     const int count = rows_on_page();
     const int entries = static_cast<int>(entries_.size()) - 1;  // the last one
     auto move = [&](int to) {
@@ -523,7 +536,7 @@ void HostMenu::wheel(float notches) {
         dirty_ = true;
         return;
     }
-    if (kind == Entry::Achievements) {
+    if (kind == Entry::Achievements || kind == Entry::Account) {
         scroll_ = std::clamp(scroll_ + (notches < 0 ? 2 : -2), 0,
                              std::max(0, rows_on_page() - lines_shown_));
         dirty_ = true;
@@ -613,7 +626,7 @@ void HostMenu::draw(Canvas& c) {
         c.text(*bold_, e.label, px, 46 * u, 27 * u, kText, pw);
     if (e.kind == Entry::Section) draw_rows(c, e, px, 92 * u, pw, h - 92 * u - footer);
     else if (e.kind == Entry::Controls) draw_controls(c, px, 84 * u, pw, h - 84 * u - footer);
-    else if (e.kind == Entry::Achievements) draw_achievements(c, px, 84 * u, pw, h - 84 * u - footer);
+    else if (reading(e)) draw_achievements(c, e, px, 84 * u, pw, h - 84 * u - footer);
     else if (e.kind != Entry::Action) draw_cards(c, e, px, 84 * u, pw, h - 84 * u - footer);
     else c.text(*regular_, e.item->description ? e.item->description : "", px, 46 * u,
                 21 * u, kDim, pw);
@@ -744,19 +757,28 @@ void HostMenu::draw_controls(Canvas& c, float x, float y, float w, float h) {
     }
 }
 
-void HostMenu::draw_achievements(Canvas& c, float x, float y, float w, float h) {
+void HostMenu::draw_achievements(Canvas& c, const Entry& e, float x, float y, float w, float h) {
     const float u = std::min(panel_h_ / 820.0f, panel_w_ / 1230.0f);
     const float line = 66 * u;
-    const int n = static_cast<int>(achievements_.size());
+    const std::vector<HostMenuAchievement>& achievements = achievements_of(e);
+    const int n = static_cast<int>(achievements.size());
     int earned = 0;
-    for (const HostMenuAchievement& a : achievements_) earned += a.earned;
+    for (const HostMenuAchievement& a : achievements) earned += a.earned;
     // How many of them, beside the page's name.
-    const std::string total = std::to_string(earned) + " of " + std::to_string(n);
+    const std::string total = e.kind == Entry::Account
+                                  ? account_status_
+                                  : std::to_string(earned) + " of " + std::to_string(n);
+    if (e.kind == Entry::Account) {
+        c.text(*regular_, "Those you have earned. The others stay hidden, as they can give away the story.",
+               x, y + 8 * u, 17 * u, kDim, w);
+        y += 34 * u;
+        h -= 34 * u;
+    }
     c.text(*regular_, total, x + w - regular_->measure(total, 20 * u), 46 * u, 20 * u, kDim);
     lines_shown_ = std::max(1, static_cast<int>(h / line));
     scroll_ = std::clamp(scroll_, 0, std::max(0, n - lines_shown_));
     for (int i = scroll_; i < std::min(n, scroll_ + lines_shown_); ++i) {
-        const HostMenuAchievement& a = achievements_[i];
+        const HostMenuAchievement& a = achievements[i];
         const float ry = y + (i - scroll_) * line, rh = line - 6 * u, mid = ry + rh / 2;
         const bool selected = in_page_ && i == row_;
         hits_.push_back({Hit::Row, i, x - 14 * u, ry, w + 28 * u, rh});

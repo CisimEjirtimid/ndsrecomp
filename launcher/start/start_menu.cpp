@@ -71,7 +71,9 @@ void Menu::type(const std::string& text) {
     bool typed = false;
     const char* p = text.c_str();
     for (const char* from = p; const int cp = ui::decode_utf8(&p); from = p) {
-        if (cp < 0x20 || (cp == ' ' && v.empty()) || !regular_->has(cp) || length() >= 32) continue;
+        if (cp < 0x20 || (cp == ' ' && v.empty()) || (!page_.secret && !regular_->has(cp)) ||
+            length() >= page_.limit)
+            continue;
         v.append(from, p);
         typed = true;
     }
@@ -176,9 +178,15 @@ const std::vector<uint32_t>& Menu::render(int w, int h) {
         const float bh = 50 * u, cy = y + bh / 2, size = 24 * u;
         c.rect(x - 16 * u, y, room + 32 * u, bh, ui::kEmpty, 8 * u);
         c.rect(x - 16 * u, y + bh - 2 * u, room + 32 * u, 2 * u, ui::kAccent);
-        const float tw = std::min(regular_->measure(page_.value, size), room);
+        std::string shown = page_.value;
+        if (page_.secret) {
+            shown.clear();
+            for (const char ch : page_.value)
+                if ((ch & 0xC0) != 0x80) shown += "\xE2\x80\xA2";
+        }
+        const float tw = std::min(regular_->measure(shown, size), room);
         if (page_.replace) c.rect(x - 3 * u, cy - 15 * u, tw + 6 * u, 30 * u, ui::kControlOn, 3 * u);
-        c.text(*regular_, page_.value, x, cy, size, ui::kText, room);
+        c.text(*regular_, shown, x, cy, size, ui::kText, room);
         if (!page_.replace) c.rect(x + tw + 2 * u, cy - 14 * u, 2 * u, 28 * u, ui::kAccent);
         y += bh + 16 * u;
     }
@@ -190,8 +198,11 @@ const std::vector<uint32_t>& Menu::render(int w, int h) {
     const int n = static_cast<int>(page_.items.size());
     const bool details = std::any_of(page_.items.begin(), page_.items.end(),
                                      [](const Item& i) { return !i.detail.empty(); });
-    const float line = (details ? 70 : 54) * u;
-    shown_ = std::max(1, static_cast<int>((end - y) / line));
+    // A little closer when that shows them all; else room to say how many more.
+    float line = (details ? 70 : 54) * u;
+    if (n * line > end - y) line = std::max((end - y) / std::max(n, 1), (details ? 60 : 48) * u);
+    const bool all = n * line <= end - y + 1;
+    shown_ = all ? std::max(n, 1) : std::max(1, static_cast<int>((end - y - 16 * u) / line));
     scroll_ = std::clamp(scroll_, 0, std::max(0, n - shown_));
     for (int i = scroll_; i < std::min(n, scroll_ + shown_); ++i) {
         const Item& item = page_.items[i];

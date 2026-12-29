@@ -223,6 +223,18 @@ int main(int argc, char** argv) {
     m.set_achievements({});
     expect(m.render(1600, 900).pixels, "the page goes with the last of them");
 
+    // An account's page is there with nothing earned yet, and goes by its label.
+    m.set_account("Account", "Connecting", {});
+    m.close();
+    press(m, Toggle);
+    for (int i = 0; i < 3; ++i) press(m, Down);
+    press(m, Accept);
+    expect(m.render(1600, 900).pixels, "an account without achievements draws");
+    m.set_account("Account", "1 of 4 earned", {{"Title", "Detail", true, "Dec 29, 2026", 0, 0}});
+    expect(m.render(1600, 900).changed, "and follows its news");
+    m.set_account("", "", {});
+    expect(m.render(1600, 900).pixels, "the account's page goes with its label");
+
     // Mouse: beside the panel closes; every size draws.
     for (const auto& size : {std::pair{640, 360}, {1600, 900}, {3840, 2160}, {900, 1600}}) {
         const HostMenu::Surface s = m.render(size.first, size.second);

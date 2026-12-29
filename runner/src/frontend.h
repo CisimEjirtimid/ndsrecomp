@@ -391,6 +391,10 @@ struct NdsFrontendOptions {
     // Optional launcher-owned settings file. Runtime-only menu changes update
     // the existing key/value file when the launcher passes this path.
     std::string runtime_settings_path;
+    // Who is logged in at RetroAchievements (retro_achievements.h) and the
+    // game file they know the game by. Empty: not used.
+    std::string retro_achievements_path;
+    std::string rom_path;
     // Runtime menu heading: the cartridge's own banner title
     // (nds_rom_banner_title), empty when no cartridge is inserted.
     std::string game_title;

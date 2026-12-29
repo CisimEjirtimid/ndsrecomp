@@ -30,6 +30,8 @@ struct Page {
     Item::Tone text_tone = Item::Plain;
     // A line to type, above the items. `replace`: typing starts it anew.
     bool entry = false, replace = false;
+    bool secret = false;   // shown as dots, any letter taken
+    int limit = 32;        // letters
     std::string value;
 };
 

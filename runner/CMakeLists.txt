@@ -1176,6 +1176,44 @@ add_custom_command(TARGET nds_runner POST_BUILD
         "${NDS_RECOMP_UI_ROOT}/assets/common/fonts/NOTICE.md"
         "$<TARGET_FILE_DIR:nds_runner>/fonts")
 
+# RetroAchievements (docs/retro_achievements.md). Their server knows each
+# port by the name it sends, so a build has it only with a name of its own.
+set(NDS_RA_CLIENT_NAME "" CACHE STRING
+    "Name this build gives RetroAchievements (letters, digits and hyphens; empty: without them)")
+set(NDS_RA_CLIENT_VERSION "1.0.0" CACHE STRING "Its version there, numbers going up")
+if(NDS_RA_CLIENT_NAME)
+    if(NOT NDS_RA_CLIENT_NAME MATCHES "^[A-Za-z0-9-]+$")
+        message(FATAL_ERROR "NDS_RA_CLIENT_NAME: letters, digits and hyphens only")
+    endif()
+    if(NOT NDS_RA_CLIENT_VERSION MATCHES "^[0-9]+(\\.[0-9]+)*$")
+        message(FATAL_ERROR "NDS_RA_CLIENT_VERSION: numbers and dots only")
+    endif()
+    if(NOT WIN32)
+        message(FATAL_ERROR "RetroAchievements: only the Windows web client is written (ra_http.cpp)")
+    endif()
+    set(NDS_RCHEEVOS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/rcheevos")
+    if(NOT EXISTS "${NDS_RCHEEVOS_ROOT}/include/rc_client.h")
+        message(FATAL_ERROR "RetroAchievements needs the submodule third_party/rcheevos")
+    endif()
+    file(GLOB _rcheevos
+        "${NDS_RCHEEVOS_ROOT}/src/*.c" "${NDS_RCHEEVOS_ROOT}/src/rapi/*.c"
+        "${NDS_RCHEEVOS_ROOT}/src/rcheevos/*.c" "${NDS_RCHEEVOS_ROOT}/src/rhash/*.c")
+    list(FILTER _rcheevos EXCLUDE REGEX "rc_libretro|rc_client_(external|raintegration)")
+    add_library(nds_retro_achievements STATIC
+        src/retro_achievements.cpp src/ra_http.cpp ${_rcheevos})
+    target_include_directories(nds_retro_achievements PUBLIC src
+        PRIVATE "${NDS_RCHEEVOS_ROOT}/include")
+    target_compile_definitions(nds_retro_achievements
+        PUBLIC NDS_RA_CLIENT_NAME="${NDS_RA_CLIENT_NAME}"
+               NDS_RA_CLIENT_VERSION="${NDS_RA_CLIENT_VERSION}"
+        PRIVATE RC_DISABLE_LUA RC_CLIENT_SUPPORTS_HASH)
+    if(NOT MSVC)
+        set_source_files_properties(${_rcheevos} PROPERTIES COMPILE_OPTIONS "-w")
+    endif()
+    target_link_libraries(nds_retro_achievements PRIVATE winhttp crypt32)
+    target_link_libraries(nds_runner PRIVATE nds_retro_achievements)
+endif()
+
 # The title's start window (docs/start_window.md): it runs nds_runner beside
 # it, so it is built next to it; NDS_START_CONFIG is what it opens when
 # started without an argument (a double click).
@@ -1193,6 +1231,9 @@ if(NDS_SDL_BACKEND STREQUAL "SDL3")
         ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support
         "${NDS_RECOMP_UI_ROOT}/src/third_party")
     ndsrecomp_link_tomlpp(nds_start)
+    if(TARGET nds_retro_achievements)
+        target_link_libraries(nds_start PRIVATE nds_retro_achievements)
+    endif()
     if(NDS_START_CONFIG)
         target_compile_definitions(nds_start PRIVATE
             NDS_START_CONFIG="${NDS_START_CONFIG}")
@@ -1774,6 +1815,13 @@ ndsrecomp_link_tomlpp(frontend_config_test)
       ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/armv4t
       ${NDS_ARM_RECOMP_INCLUDE_DIRS})
   add_test(NAME savestate_slots_test COMMAND savestate_slots_test)
+
+  if(TARGET nds_retro_achievements AND Python3_Interpreter_FOUND)
+    add_executable(retro_achievements_test tests/retro_achievements_test.cpp)
+    target_link_libraries(retro_achievements_test PRIVATE nds_retro_achievements)
+    add_test(NAME retro_achievements_test COMMAND "${Python3_EXECUTABLE}" -I
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/ra_server.py" "$<TARGET_FILE:retro_achievements_test>")
+  endif()
 
   add_executable(host_menu_test tests/host_menu_test.cpp src/host_menu.cpp
       src/ui_canvas.cpp)
