@@ -618,6 +618,8 @@ int main(int argc, char** argv) {
             cli_diagnostics_dir = argv[++i];
         } else if (a == "--diagnostics-interval-ms" && i + 1 < argc) {
             cli_diagnostics_interval_ms = argv[++i];
+        } else if (a == "--retroachievements" && i + 1 < argc) {
+            frontend_options.retro_achievements_path = argv[++i];
         } else if (a == "--runtime-settings-path" && i + 1 < argc) {
             cli_runtime_settings_path = argv[++i];
         } else if (a == "--coverage-manifest" && i + 1 < argc) {
@@ -837,7 +839,7 @@ int main(int argc, char** argv) {
                 "[--capture-out DIR --capture-size WxH --capture-layout stacked|top-large "
                 "--capture-from N --capture-to N --capture-every K --capture-wav FILE "
                 "--input-script FILE --exit-at-frame N] (headless capture, implies --interactive) "
-                "[--runtime-settings-path FILE] "
+                "[--runtime-settings-path FILE] [--retroachievements FILE] "
                 "[--coverage-manifest out.json|--no-coverage-manifest] "
                 "[--firmware-path firmware.bin] "
                 "[--bios7-path biosnds7.rom] [--bios9-path biosnds9.rom] "
@@ -2091,6 +2093,7 @@ int main(int argc, char** argv) {
     debug_set_savestate_identity(savestate_build_id, rom_sha1);
     frontend_options.savestate_build_id = savestate_build_id;
     frontend_options.savestate_rom_sha1 = rom_sha1;
+    frontend_options.rom_path = rom_path;
     nds_arm9_native_prepare_initialize(rom_sha1);
 #if defined(NDS_MPH_SUBMIT_HLE)
     if (mph_submit::initialize(rom_sha1.c_str()))

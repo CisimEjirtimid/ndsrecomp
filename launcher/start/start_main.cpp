@@ -18,6 +18,9 @@
 #include "start_files.h"
 #include "start_menu.h"
 #include "ui_canvas.h"
+#if defined(NDS_RA_CLIENT_NAME)
+#include "retro_achievements.h"
+#endif
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -180,6 +183,7 @@ enum Action {
     kProfiles, kNew, kCopy, kRename, kDelete,  // the profiles page
     kNamed, kDeleteNow,                        // and those it opens
     kGames,
+    kRetro, kRetroLogin, kRetroNext, kRetroLogout,  // RetroAchievements
     kChoose = 100,   // + File
     kRestore = 200,  // + backup
     kProfile = 300,  // + its number
@@ -191,7 +195,8 @@ public:
     int run(const fs::path& config_path);
 
 private:
-    enum class View { Games, Home, Files, Save, Profiles, Name, Delete, Message };
+    enum class View { Games, Home, Files, Save, Profiles, Name, Delete, Message,
+                      Retro, RetroUser, RetroPassword, RetroWait };
 
     void use_game(int index);
     void check_files();
@@ -205,6 +210,20 @@ private:
     void show_delete();
     void name_done();
     void use_profile(int id);
+#if defined(NDS_RA_CLIENT_NAME)
+    // The account is the player's, for every game and profile.
+    fs::path retro_file() const { return library_.data / "retroachievements.txt"; }
+    void show_retro();
+    void show_retro_entry(View which, const std::string& error = {});
+    void retro_next();
+    void retro_poll();
+    RaAccount retro_account_;
+    RaLogin retro_login_;
+    std::string retro_user_, retro_note_;
+#endif
+    bool typing() const {
+        return view_ == View::Name || view_ == View::RetroUser || view_ == View::RetroPassword;
+    }
     void show_message(std::string title, std::string text, bool bad, View back, bool log = false);
     void act(int action);
     void go_back();
@@ -332,6 +351,12 @@ void App::show_home(bool keep) {
     p.items.push_back({kSave, "Save file", "Import, back up or restore", Item::Plain, true});
     p.items.push_back({kFiles, "Game files", ok ? "All in place" : "Needs your attention",
                        ok ? Item::Good : Item::Bad, true});
+#if defined(NDS_RA_CLIENT_NAME)
+    p.items.push_back({kRetro, "RetroAchievements",
+                       ra_read_account(to_utf8(retro_file()), &retro_account_)
+                           ? "Logged in as " + retro_account_.user : "Not logged in",
+                       Item::Plain, true});
+#endif
     if (library_.games.size() > 1) {
         std::string others;
         for (const Config& c : library_.games)
@@ -465,6 +490,75 @@ void App::show_save(bool keep) {
     menu_.set_page(std::move(p), keep);
 }
 
+#if defined(NDS_RA_CLIENT_NAME)
+void App::show_retro() {
+    view_ = View::Retro;
+    const bool in = ra_read_account(to_utf8(retro_file()), &retro_account_);
+    Page p;
+    p.title = "RetroAchievements";
+    p.text = !retro_note_.empty() ? retro_note_
+             : in ? "Logged in as " + retro_account_.user + "."
+                  : "Earn the achievements players made for these games at retroachievements.org, "
+                    "on your account there. In casual mode, as with any recompiled game.";
+    if (!retro_note_.empty()) p.text_tone = Item::Good;
+    if (in) p.items.push_back({kRetroLogout, "Log out", retro_account_.user, Item::Plain, true});
+    else p.items.push_back({kRetroLogin, "Log in", "With your account there", Item::Plain, true});
+    p.items.push_back({kHome, "Done", "", Item::Plain, true});
+    p.note = "While you are logged in, the site is told which game you play, when, and what you "
+             "earn, and that you play it in " NDS_RA_CLIENT_NAME ". Your profile there shows it.";
+    menu_.set_page(std::move(p));
+}
+
+void App::show_retro_entry(View which, const std::string& error) {
+    view_ = which;
+    const bool secret = which == View::RetroPassword;
+    Page p;
+    p.title = secret ? "Password of " + retro_user_ : "Your name at RetroAchievements";
+    p.text = !error.empty() ? error
+             : secret ? "It is sent to RetroAchievements this once and not kept."
+                      : "Type it as you log in there.";
+    if (!error.empty()) p.text_tone = Item::Bad;
+    p.entry = true;
+    p.secret = secret;
+    p.limit = secret ? 255 : 32;
+    if (!secret) p.value = retro_user_;
+    p.items.push_back({kRetroNext, secret ? "Log in" : "Next", "", Item::Plain, true});
+    p.items.push_back({kHome, "Cancel", "", Item::Plain, true});
+    menu_.set_page(std::move(p));
+    SDL_StartTextInput(window_);
+}
+
+void App::retro_next() {
+    const std::string value = menu_.value();
+    if (value.empty()) return;
+    if (view_ == View::RetroUser) {
+        retro_user_ = value;
+        return show_retro_entry(View::RetroPassword);
+    }
+    SDL_StopTextInput(window_);
+    retro_login_.begin(retro_user_, value);
+    view_ = View::RetroWait;
+    Page p;
+    p.title = "RetroAchievements";
+    p.text = "Logging in...";
+    p.items.push_back({kHome, "Cancel", "", Item::Plain, true});
+    menu_.set_page(std::move(p));
+}
+
+void App::retro_poll() {
+    if (view_ != View::RetroWait) return;
+    std::string error;
+    if (!retro_login_.poll(&retro_account_, &error)) return;
+    if (!error.empty()) return show_retro_entry(View::RetroUser, error);
+    if (!ra_write_account(to_utf8(retro_file()), retro_account_))
+        return show_message("Not logged in", "The login could not be kept in " +
+                            to_utf8(retro_file()) + ".", true, View::Home);
+    retro_note_ = "Logged in as " + retro_account_.user + ". It starts with the next game.";
+    show_retro();
+    retro_note_.clear();
+}
+#endif
+
 void App::show_message(std::string title, std::string text, bool bad, View back, bool log) {
     view_ = View::Message;
     message_back_ = back;
@@ -480,7 +574,12 @@ void App::show_message(std::string title, std::string text, bool bad, View back,
 void App::go_back() {
     save_note_.clear();
     profile_note_.clear();
-    if (view_ == View::Name) SDL_StopTextInput(window_);
+    if (typing()) SDL_StopTextInput(window_);
+#if defined(NDS_RA_CLIENT_NAME)
+    if (view_ == View::RetroWait) retro_login_.cancel();  // the answer is not waited for
+    if (view_ == View::RetroUser || view_ == View::RetroPassword || view_ == View::RetroWait)
+        return show_retro();
+#endif
     if (view_ == View::Home || (view_ == View::Games && game_ < 0)) quit_ = true;
     else if (view_ == View::Message && message_back_ == View::Files) show_files();
     else if (view_ == View::Message && message_back_ == View::Save) show_save();
@@ -626,6 +725,16 @@ void App::act(int action) {
     case kSave: return show_save();
     case kProfiles: return show_profiles();
     case kGames: return show_games();
+#if defined(NDS_RA_CLIENT_NAME)
+    case kRetro: return show_retro();
+    case kRetroLogin: return show_retro_entry(View::RetroUser);
+    case kRetroNext: return retro_next();
+    case kRetroLogout: {
+        std::error_code ec;
+        fs::remove(retro_file(), ec);
+        return show_retro();
+    }
+#endif
     case kNew: case kCopy: case kRename:
         profile_note_.clear();
         return show_name(action);
@@ -660,7 +769,11 @@ void App::play(bool resume) {
     if (!back_up_save(config_, &error)) return show_message("Not started", error, true, View::Home);
     fs::create_directories(config_.work, ec);
     for (const fs::path& d : config_.make_dirs) fs::create_directories(d, ec);
-    const Launch launch = build_launch(config_, choices_, resume);
+    Launch launch = build_launch(config_, choices_, resume);
+#if defined(NDS_RA_CLIENT_NAME)
+    if (fs::exists(retro_file(), ec))
+        launch.args.insert(launch.args.end(), {"--retroachievements", to_utf8(retro_file())});
+#endif
     last_log_ = launch.log;
     note_last_game(library_, game_);
     Process process;
@@ -730,7 +843,7 @@ void App::handle(const SDL_Event& e) {
         break;
     case SDL_EVENT_KEY_DOWN:
         menu_.set_pad(false);
-        if (view_ == View::Name) {  // letters are typed
+        if (typing()) {  // letters are typed
             switch (e.key.key) {
             case SDLK_UP: menu_.input(Input::Up); break;
             case SDLK_DOWN: case SDLK_TAB: menu_.input(Input::Down); break;
@@ -763,7 +876,7 @@ void App::handle(const SDL_Event& e) {
         }
         break;
     case SDL_EVENT_TEXT_INPUT:
-        if (view_ == View::Name) menu_.type(e.text.text);
+        if (typing()) menu_.type(e.text.text);
         break;
     case SDL_EVENT_GAMEPAD_ADDED: SDL_OpenGamepad(e.gdevice.which); break;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
@@ -865,7 +978,7 @@ int App::run(const fs::path& config_path) {
     bool redraw = true;
     while (!quit_) {
         SDL_Event e;
-        if (SDL_WaitEventTimeout(&e, 250)) {
+        if (SDL_WaitEventTimeout(&e, view_ == View::RetroWait ? 30 : 250)) {
             do {
                 if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST)
                     redraw = true;
@@ -873,6 +986,9 @@ int App::run(const fs::path& config_path) {
                 if (const int action = menu_.take_action()) act(action);
             } while (!quit_ && SDL_PollEvent(&e));
         }
+#if defined(NDS_RA_CLIENT_NAME)
+        retro_poll();
+#endif
         if (!quit_ && (redraw || menu_.dirty())) draw();
         redraw = false;
     }

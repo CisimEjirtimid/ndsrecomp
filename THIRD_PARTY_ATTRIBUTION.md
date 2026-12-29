@@ -304,6 +304,16 @@ write PNGs with `stb_image_write` (v1.16).
 - Local scope: `runner/vendor/stb/`, compiled once (static, PNG only) in
   `runner/src/melonds_compute/TextureUpscale.cpp`
 
+## rcheevos (RetroAchievements)
+
+A build with `NDS_RA_CLIENT_NAME` links RetroAchievements' client library.
+
+- Upstream: https://github.com/RetroAchievements/rcheevos (v12.5.0)
+- Copyright (c) 2018 RetroAchievements.org
+- License: MIT (`third_party/rcheevos/LICENSE`)
+- Local scope: submodule `third_party/rcheevos`, unchanged, used by
+  `runner/src/retro_achievements.cpp`
+
 ## mGBA
 
 mGBA is copyright © Jeffrey Pfau and contributors and is distributed under the

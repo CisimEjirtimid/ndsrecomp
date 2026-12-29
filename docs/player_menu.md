@@ -90,6 +90,7 @@ All in `runner/plugin_api/nds_title_plugin.h`:
   savestate, which forgets them all. `NDS_DEBUG_MOMENTS=1` logs each.
 - `achievement`: the lines of an Achievements page (title, what for, when it
   was earned, progress), asked for as the menu opens. The plugin keeps them.
+  RetroAchievements have a page of their own (`retro_achievements.md`).
 - `NdsTitleHost.keep_chapter` (with `chapters` set): the game is at the start
   of a chapter, to be kept for the Chapters page; its picture later.
 - `NdsTitleHost.notify`: a notice of two lines over the game for five

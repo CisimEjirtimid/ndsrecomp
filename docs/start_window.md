@@ -24,6 +24,8 @@ its config. SDL3 builds only.
 - **Game files**: the game, both BIOS dumps and the firmware, each with what
   is wrong with it. Choose one, or drop files anywhere on the window: which
   file it is follows from its contents.
+- **RetroAchievements**, in a build with a name for them: log in to earn the
+  site's achievements (`retro_achievements.md`).
 - When the game stops with an error, the window comes back with the reason
   and the log. When it closes normally, so does the window.
 

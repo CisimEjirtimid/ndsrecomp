@@ -76,6 +76,10 @@ public:
     void set_bindings(std::vector<HostMenuBinding> bindings);
     // The Achievements page, in the order given; empty: none.
     void set_achievements(std::vector<HostMenuAchievement> achievements);
+    // A page like it for an account elsewhere, `label` its name, with how it
+    // stands under it; an empty label: none.
+    void set_account(const std::string& label, const std::string& status,
+                     std::vector<HostMenuAchievement> achievements);
     // Waiting for the key or button of the selected cell: it then has the
     // input, and the caller says when it is over.
     void set_capturing(bool on);
@@ -113,7 +117,7 @@ public:
 
 private:
     struct Entry {
-        enum Kind { Action, LoadPage, SavePage, Chapters, Section, Controls, Achievements } kind = Section;
+        enum Kind { Action, LoadPage, SavePage, Chapters, Section, Controls, Achievements, Account } kind = Section;
         const RecompRuntimeUiItem* item = nullptr;
         std::string label;
         std::vector<const RecompRuntimeUiItem*> rows;
@@ -150,7 +154,13 @@ private:
     void draw(Canvas& c);
     void draw_rows(Canvas& c, const Entry& e, float x, float y, float w, float h);
     void draw_controls(Canvas& c, float x, float y, float w, float h);
-    void draw_achievements(Canvas& c, float x, float y, float w, float h);
+    void draw_achievements(Canvas& c, const Entry& e, float x, float y, float w, float h);
+    static bool reading(const Entry& e) {
+        return e.kind == Entry::Achievements || e.kind == Entry::Account;
+    }
+    const std::vector<HostMenuAchievement>& achievements_of(const Entry& e) const {
+        return e.kind == Entry::Account ? account_ : achievements_;
+    }
     void draw_cards(Canvas& c, const Entry& e, float x, float y, float w, float h);
 
     const RecompRuntimeUiConfig* config_ = nullptr;
@@ -171,7 +181,8 @@ private:
     std::vector<Entry> entries_;
     std::vector<HostMenuSlot> slots_;
     std::vector<HostMenuBinding> bindings_;
-    std::vector<HostMenuAchievement> achievements_;
+    std::vector<HostMenuAchievement> achievements_, account_;
+    std::string account_label_, account_status_;
     std::vector<Hit> hits_;
     int dragging_ = -1;       // the slider row held with the mouse
     float mouse_x_ = -1, mouse_y_ = -1;

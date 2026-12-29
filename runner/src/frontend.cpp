@@ -47,6 +47,9 @@
 #include "scheduler.h"
 #include "savestate_slots.h"
 #include "host_menu.h"
+#if defined(NDS_RA_CLIENT_NAME)
+#include "retro_achievements.h"
+#endif
 #include "ui_canvas.h"
 #include "spu.h"
 #include "title_patches.h"
@@ -4865,6 +4868,43 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         }
         g_host_menu->set_achievements(std::move(list));
     };
+#if defined(NDS_RA_CLIENT_NAME)
+    // RetroAchievements (docs/retro_achievements.md): for a player's own
+    // session, not one opened at a captured scene.
+    std::unique_ptr<RetroAchievements> retro;
+    unsigned retro_shown = 0;
+    if (RaAccount account; !options.retro_achievements_path.empty() &&
+                           options.startup_state_path.empty() && !options.rom_path.empty() &&
+                           ra_read_account(options.retro_achievements_path, &account)) {
+        retro = std::make_unique<RetroAchievements>();
+        // Their DS memory: the main memory, and the data TCM at 0x1000000.
+        retro->start(account, options.rom_path, [](uint32_t address, uint8_t* out, uint32_t size) {
+            const bool tcm = address >= 0x1000000u;
+            BusRegion region{};
+            if (!bus_get_region(tcm ? "dtcm" : "mainram", &region)) return 0u;
+            const uint32_t at = tcm ? address - 0x1000000u : address;
+            const uint32_t length = std::min(region.len, tcm ? 0x4000u : 0x400000u);
+            if (at >= length) return 0u;
+            size = std::min(size, length - at);
+            std::memcpy(out, region.ptr + at, size);
+            return size;
+        });
+    }
+    auto refresh_retro = [&]() {
+        if (!retro || !g_host_menu || retro->revision() == retro_shown) return;
+        retro_shown = retro->revision();
+        std::vector<HostMenuAchievement> list;
+        for (const RaAchievement& a : retro->earned()) {
+            char when[32] = {};
+            const std::time_t at = static_cast<std::time_t>(a.earned_at);
+            if (at > 0)
+                if (const std::tm* local = std::localtime(&at))
+                    std::strftime(when, sizeof(when), "%b %d, %Y", local);
+            list.push_back({a.title, a.detail, true, when, 0, 0});
+        }
+        g_host_menu->set_account("RetroAchievements", retro->status(), std::move(list));
+    };
+#endif
     auto finish_runtime_menu_input = [&](bool was_open) {
         if (runtime_menu_state.close_requested) {
             runtime_menu_state.close_requested = false;
@@ -5051,6 +5091,9 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         host_input_after_load();
         nds_savestate_forget_moments();
         nds_title_plugin_note_restored(NDS_RESTORED_STATE);
+#if defined(NDS_RA_CLIENT_NAME)
+        if (retro) retro->restored();
+#endif
     };
     // The moments a title plugin keeps and goes back to.
     auto serve_moments = [&]() {
@@ -5069,6 +5112,9 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 nds_savestate_reset_host_history();
                 host_input_after_load();
                 nds_title_plugin_note_restored(id);
+#if defined(NDS_RA_CLIENT_NAME)
+                if (retro) retro->restored();
+#endif
             }
             std::fprintf(stderr, "[savestate] back to moment %u: %s (%.1f ms)\n", id,
                          ok ? "done" : error.c_str(), ms());
@@ -5512,6 +5558,15 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         const bool held = g_frontend_paused || host_menu_open();
         if (picture_slot && !g_window_shot.wanted) write_slot_picture();
         serve_chapters();
+#if defined(NDS_RA_CLIENT_NAME)
+        // Nothing is earned in a chapter played again: it may be from
+        // someone else's game.
+        if (retro) {
+            if (held || replay.active()) retro->idle();
+            else retro->frame();
+            refresh_retro();
+        }
+#endif
         {
             const uint64_t now = SDL_GetPerformanceCounter();
             const double seconds = static_cast<double>(now - played_counter) /
@@ -5537,6 +5592,11 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             if (nds_title_plugin_take_notice(&notice)) {
                 g_host_menu->set_toast(notice.title, notice.detail);
                 savestate_notice_until = SDL_GetPerformanceCounter() + frequency * 5u;
+#if defined(NDS_RA_CLIENT_NAME)
+            } else if (retro && retro->take_notice(&notice.title, &notice.detail)) {
+                g_host_menu->set_toast(notice.title, notice.detail);
+                savestate_notice_until = SDL_GetPerformanceCounter() + frequency * 5u;
+#endif
             } else {
                 g_host_menu->set_toast("");
             }
@@ -7281,6 +7341,9 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         runtime_ui = nullptr;
     }
     destroy_presentation(presentation);
+#if defined(NDS_RA_CLIENT_NAME)
+    retro.reset();  // the window is gone; what was earned last still goes out
+#endif
     SDL_Quit();
     std::fprintf(stderr, "[sdl] closed after %llu presented frames\n",
                  static_cast<unsigned long long>(shown_frames));

@@ -29,3 +29,6 @@
 [submodule "external/recomp-presentation-core"]
 	path = external/recomp-presentation-core
 	url = https://github.com/RetroPortingToolKit/recomp-presentation-core.git
+[submodule "third_party/rcheevos"]
+	path = third_party/rcheevos
+	url = https://github.com/RetroAchievements/rcheevos.git
