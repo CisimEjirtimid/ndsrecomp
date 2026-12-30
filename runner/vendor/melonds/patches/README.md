@@ -556,3 +556,12 @@ untouched. Off, the sampling is byte-for-byte the previous `texture()` call;
 the software renderer never filters. The patch also carries the
 compute side of 0027's depth-only polygons (attribute bit 31), so it
 applies after it.
+
+## 0029-gpu3d-compute-filter-polygon-texels.patch
+
+`src/GPU3D_Compute_shaders.h`: 0028's filter reads only texels the polygon
+covers, bounded by the texture coordinates at the ends of its first, current
+and last rows. A tap past them read what the DS never draws there: the
+drawing beside this one on a shared sheet, or the opposite edge of a
+repeating texture, a dark hairline along the polygon's edge. Nearest
+sampling and the software renderer are unchanged. Applies after 0028.

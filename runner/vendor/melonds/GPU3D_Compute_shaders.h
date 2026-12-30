@@ -1198,6 +1198,24 @@ uvec4 SampleFiltered(Polygon polygon, XSpanSetup xspan, ivec2 position, ivec2 uv
     }
     float footprint = max(length(dx), length(dy));
 
+    // The texels the polygon covers, from its spans' ends: a neighbour past
+    // them is not drawn, and may be another drawing's on the same sheet, or
+    // the opposite edge's of a repeating texture (a line along the polygon's
+    // edge).
+    vec2 lo = st, hi = st;
+    for (int e = 0; e < 3; e++)
+    {
+        XSpanSetup end = e == 0 ? xspan
+            : XSpanSetups[polygon.FirstXSpan + (e == 1 ? 0 : polygon.YBot - 1 - polygon.YTop)];
+        vec2 a = vec2(end.TexcoordU0, end.TexcoordV0) * scale;
+        vec2 b = vec2(end.TexcoordU1, end.TexcoordV1) * scale;
+        lo = min(lo, min(a, b));
+        hi = max(hi, max(a, b));
+    }
+    // (`scale`: a sixteenth of a DS texel, what the coordinates resolve.)
+    ivec2 first = ivec2(floor(lo + scale));
+    ivec2 last = max(ivec2(ceil(hi - scale)) - 1, first);
+
     int layer = int(polygon.TextureLayer);
     uint flags = polygon.TexFlags;
     vec4 acc = vec4(0.0);
@@ -1207,10 +1225,10 @@ uvec4 SampleFiltered(Polygon polygon, XSpanSetup xspan, ivec2 position, ivec2 uv
         vec2 p = st - 0.5;
         ivec2 i0 = ivec2(floor(p));
         vec2 f = p - vec2(i0);
-        TexAccumulate(acc, weight, TexFetch(i0, size, layer, flags), (1.0 - f.x) * (1.0 - f.y));
-        TexAccumulate(acc, weight, TexFetch(i0 + ivec2(1, 0), size, layer, flags), f.x * (1.0 - f.y));
-        TexAccumulate(acc, weight, TexFetch(i0 + ivec2(0, 1), size, layer, flags), (1.0 - f.x) * f.y);
-        TexAccumulate(acc, weight, TexFetch(i0 + ivec2(1, 1), size, layer, flags), f.x * f.y);
+        TexAccumulate(acc, weight, TexFetch(clamp(i0, first, last), size, layer, flags), (1.0 - f.x) * (1.0 - f.y));
+        TexAccumulate(acc, weight, TexFetch(clamp(i0 + ivec2(1, 0), first, last), size, layer, flags), f.x * (1.0 - f.y));
+        TexAccumulate(acc, weight, TexFetch(clamp(i0 + ivec2(0, 1), first, last), size, layer, flags), (1.0 - f.x) * f.y);
+        TexAccumulate(acc, weight, TexFetch(clamp(i0 + ivec2(1, 1), first, last), size, layer, flags), f.x * f.y);
     }
     else
     {
@@ -1221,7 +1239,7 @@ uvec4 SampleFiltered(Polygon polygon, XSpanSetup xspan, ivec2 position, ivec2 uv
             {
                 vec2 o = (vec2(i, j) + 0.5) / float(n) - 0.5;
                 vec2 p = st + dx * o.x + dy * o.y;
-                TexAccumulate(acc, weight, TexFetch(ivec2(floor(p)), size, layer, flags), 1.0);
+                TexAccumulate(acc, weight, TexFetch(clamp(ivec2(floor(p)), first, last), size, layer, flags), 1.0);
             }
         }
     }
