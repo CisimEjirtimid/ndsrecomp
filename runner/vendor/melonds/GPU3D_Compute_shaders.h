@@ -182,6 +182,21 @@ int CalcYFactorY(YSpanSetup span, int i)
     }
 }
 
+// Host texture filtering (patch 0030): the edge's texture coordinates at
+// `i` rows along it, its perspective factor in full, where the DS (and
+// CalcYFactorY) has 512 steps along an edge.
+layout (location = 4) uniform int TextureFiltering;
+
+ivec2 TexcoordAlong(YSpanSetup span, int i)
+{
+    float num = float(abs(i)) * float(span.W0n);
+    float den = float(abs(i)) * float(span.W0d) + float(abs(span.I1 - span.I0 - i)) * float(span.W1d);
+    float f = den > 0.0 ? clamp(num / den, 0.0, 1.0) : 0.0;
+    vec2 a = vec2(span.TexcoordU0, span.TexcoordV0);
+    vec2 b = vec2(span.TexcoordU1, span.TexcoordV1);
+    return ivec2(floor(mix(a, b, f) + 0.01));
+}
+
 int CalculateDx(int y, YSpanSetup span)
 {
     return span.DxInitial + (y - span.Y0) * span.Increment;
@@ -778,6 +793,12 @@ void main()
         {
             xspan.TexcoordU0 = InterpolateAttrPersp(spanL.TexcoordU0, spanL.TexcoordU1, ifactor);
             xspan.TexcoordV0 = InterpolateAttrPersp(spanL.TexcoordV0, spanL.TexcoordV1, ifactor);
+            if (TextureFiltering != 0)
+            {
+                ivec2 uv = TexcoordAlong(spanL, i);
+                xspan.TexcoordU0 = uv.x;
+                xspan.TexcoordV0 = uv.y;
+            }
 
             xspan.ColorR0 = InterpolateAttrPersp(spanL.ColorR0, spanL.ColorR1, ifactor);
             xspan.ColorG0 = InterpolateAttrPersp(spanL.ColorG0, spanL.ColorG1, ifactor);
@@ -825,6 +846,12 @@ void main()
         {
             xspan.TexcoordU1 = InterpolateAttrPersp(spanR.TexcoordU0, spanR.TexcoordU1, ifactor);
             xspan.TexcoordV1 = InterpolateAttrPersp(spanR.TexcoordV0, spanR.TexcoordV1, ifactor);
+            if (TextureFiltering != 0)
+            {
+                ivec2 uv = TexcoordAlong(spanR, i);
+                xspan.TexcoordU1 = uv.x;
+                xspan.TexcoordV1 = uv.y;
+            }
 
             xspan.ColorR1 = InterpolateAttrPersp(spanR.ColorR0, spanR.ColorR1, ifactor);
             xspan.ColorG1 = InterpolateAttrPersp(spanR.ColorG0, spanR.ColorG1, ifactor);
@@ -1152,16 +1179,22 @@ void TexAccumulate(inout vec4 acc, inout float weight, uvec4 t, float w)
 }
 
 // The texture coordinates (1/16 texel) at column x of a span, x in
-// X0..X1-1, interpolated as the pixel's own are.
+// X0..X1-1. The DS's perspective factor has 256 steps along a span
+// (CalcYFactorX), a texel each on a surface as wide as the screen: at a
+// higher resolution every pixel of a step would read the same place, and
+// an upscaled texture show no more than the DS's texels. Here it is not
+// rounded (patch 0030).
 ivec2 TexcoordAt(XSpanSetup span, int x)
 {
     if (span.X0 == span.X1)
         return ivec2(span.TexcoordU0, span.TexcoordV0);
     if ((span.Flags & XSpanSetup_Linear) == 0U)
     {
-        int ifactor = CalcYFactorX(span, x);
-        return ivec2(InterpolateAttrPersp(span.TexcoordU0, span.TexcoordU1, ifactor),
-                     InterpolateAttrPersp(span.TexcoordV0, span.TexcoordV1, ifactor));
+        float num = float(x - span.X0) * float(span.W0);
+        float den = num + float(span.X1 - x) * float(span.W1);
+        float f = den > 0.0 ? clamp(num / den, 0.0, 1.0) : 0.0;
+        return ivec2(floor(mix(vec2(span.TexcoordU0, span.TexcoordV0),
+                               vec2(span.TexcoordU1, span.TexcoordV1), f) + 0.01));
     }
     int idiff = span.X1 - span.X0;
     int i = x - span.X0;
@@ -1169,8 +1202,9 @@ ivec2 TexcoordAt(XSpanSetup span, int x)
                  InterpolateAttrLinear(span.TexcoordV0, span.TexcoordV1, i, span.XRecip, idiff));
 }
 
-uvec4 SampleFiltered(Polygon polygon, XSpanSetup xspan, ivec2 position, ivec2 uv)
+uvec4 SampleFiltered(Polygon polygon, XSpanSetup xspan, ivec2 position)
 {
+    ivec2 uv = TexcoordAt(xspan, position.x);
     ivec2 size = textureSize(CurrentTexture, 0).xy;
     // Storage texels per DS texel (the texture cache's upscale factor).
     vec2 scale = vec2(size) * InvTextureSize * (1.0 / 16.0);
@@ -1386,7 +1420,7 @@ void main()
             uvec4 texcolor;
             if (TextureFiltering != 0)
             {
-                texcolor = SampleFiltered(polygon, xspan, position, ivec2(u, v));
+                texcolor = SampleFiltered(polygon, xspan, position);
             }
             else
             {
