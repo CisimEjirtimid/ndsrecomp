@@ -565,3 +565,14 @@ and last rows. A tap past them read what the DS never draws there: the
 drawing beside this one on a shared sheet, or the opposite edge of a
 repeating texture, a dark hairline along the polygon's edge. Nearest
 sampling and the software renderer are unchanged. Applies after 0028.
+
+## 0030-gpu3d-compute-filtered-texcoord-precision.patch
+
+`src/GPU3D_Compute.cpp`, `src/GPU3D_Compute_shaders.h`: with 0028's filter on,
+texture coordinates are interpolated with the perspective factor unrounded.
+The DS has 256 steps along a span and 512 along an edge, one a texel on a
+surface as wide as the screen; at a higher internal resolution every pixel of
+a step read the same place, so a texture pack showed no more detail there than
+the DS's own texels. The filter, its footprint and the edges' coordinates use
+the full factor; depth, colours, nearest sampling and the software renderer
+are unchanged. Applies after 0029.

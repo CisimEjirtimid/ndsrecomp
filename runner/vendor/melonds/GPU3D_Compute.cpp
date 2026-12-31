@@ -972,6 +972,8 @@ void ComputeRenderer::RenderFrame(GPU& gpu)
         // calculate x-spans
         glBindImageTexture(0, YSpanIndicesTexture, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA16UI);
         glUseProgram(ShaderInterpXSpans[wbuffer]);
+        glUniform1i(UniformIdxTextureFiltering,
+            nds_texture_sampling() == NdsTextureSampling::Filtered ? 1 : 0);
         glDispatchCompute((numSetupIndices + 31) / 32, 1, 1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
 
