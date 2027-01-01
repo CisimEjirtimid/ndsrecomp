@@ -191,7 +191,16 @@ typedef struct NdsTitleHost {
      * picture of it now (the first frame often shows nothing yet). A chapter
      * replayed from that page replaces nothing. May be NULL. */
     void (*keep_chapter)(int number, const char* title);
+    /* The picture of a pad's button, as the pad in hand prints it (a cross,
+     * a green A), for a `label` that action_label or control_label gave with
+     * `pad` set: `height` (4..512) rows of 0xAARRGGBB, straight alpha, into
+     * `out` (`cap` pixels), its width in `width`. With `out` NULL, the width
+     * alone. Returns 0 when there is none: write the label. The picture of a
+     * label changes with the pad. Call from `frame` or `draw`. May be NULL. */
+    int (*pad_symbol)(const char* label, int height, uint32_t* out, size_t cap, int* width);
 } NdsTitleHost;
+/* NdsTitleHost has pad_symbol. */
+#define NDS_HOST_HAS_PAD_SYMBOLS 1
 /* NdsTitleHost has keep_chapter, NdsTitlePlugin has chapters. */
 #define NDS_HOST_HAS_CHAPTERS 1
 /* NdsTitleHost has notify, NdsTitlePlugin has achievement. */
@@ -265,8 +274,13 @@ typedef struct NdsTitleInput {
 enum {
     NDS_POINTER_NONE = 0,
     NDS_POINTER_RIGHT_STICK = 1, /* the left one still is the D-pad */
-    NDS_POINTER_BOTH_STICKS = 2
+    NDS_POINTER_BOTH_STICKS = 2,
+    /* Out of the way until the right stick moves it, and again once the
+     * D-pad or left stick is used or a few seconds pass: for a moment played
+     * with buttons that has something to click too. */
+    NDS_POINTER_ON_DEMAND = 3
 };
+#define NDS_INPUT_HAS_POINTER_ON_DEMAND 1
 /* NdsTitleInput has mouse_x / mouse_y / mouse_over, wheel and keyboard. */
 #define NDS_INPUT_HAS_POINTER 1
 #define NDS_TITLE_KEYBOARD_SIZE 512
@@ -352,12 +366,12 @@ typedef struct NdsTitleDraw {
 /* NdsTitleDraw has `keep_3d` and `tint`; NdsTitleHost has
  * `hide_3d_polygons`. */
 #define NDS_DRAW_HAS_KEEP_3D 1
-/* Host image slots for `image` and `keep_3d`. 32 since plugins compose more
+/* Host image slots for `image` and `keep_3d`. 48 since plugins compose more
  * pictures of their own at once (each screen's art and what is in front of
  * it); a plugin built with more than an older runner has should keep its
  * use of the higher slots optional (the runner ignores slots past its own
  * count). */
-#define NDS_DRAW_IMAGE_SLOTS 32
+#define NDS_DRAW_IMAGE_SLOTS 48
 
 /* A choice of the plugin's in the runner's settings menu. The runner keeps
  * what the player picked with its own settings, as `plugin.<key>=<value>`. */

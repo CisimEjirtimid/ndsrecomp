@@ -326,6 +326,9 @@ struct NdsFrontendOptions {
     // decoded texture as a PNG, named the way a pack names its files.
     std::string texture_pack_dir;
     bool texture_pack = true;
+    // Whose buttons the hints show (Esc menu Input > Button symbols): 0 those
+    // of the pad in hand, else NdsPadStyle + 1. Runtime setting pad_symbols.
+    uint8_t pad_symbols = 0;
     // Output volume, percent (Esc menu Sound > Volume).
     uint8_t volume = 100;
     // Write a savestate when the window closes (Esc menu, Load state >

@@ -13,6 +13,7 @@ both for that run. Besides the display and sound settings:
 |---|---|
 | `window` | `WxH` or `max`, written when the window closes (not in fullscreen) |
 | `autosave` | `off`, `closing` (only when the window closes) or minutes of play (5 by default) |
+| `pad_symbols` | `auto` (by the controller in use), `xbox`, `playstation` or `nintendo`: how pad buttons are drawn |
 | `bind.<action>` | that action's keys and buttons, as below |
 | `plugin.<key>` | a title plugin's own option |
 
@@ -32,6 +33,11 @@ A title sets its first bindings for the DS buttons in `game.toml`:
 up = "Up|W|dpup|"
 a = "Return|Z|a|"
 ```
+
+Pad buttons are bound by their place (`a` is the lower one, which a Nintendo
+pad prints B on) and shown as the pad in use prints them, drawn by
+`pad_symbols.cpp`. Every pad connected works; the last one touched is the
+player's.
 
 The runner's own actions: `menu` (Back), `pointer_click` (A, right trigger),
 `pointer` (right stick pressed), `blow` (M, held), `lid` (End, held),
@@ -81,7 +87,10 @@ All in `runner/plugin_api/nds_title_plugin.h`:
   same page; `NdsTitleInput.actions` says which are held.
 - `describe`: the moment in the player's words, for a state's label.
 - `NdsTitleInput.pad_pointer`: set each frame when the moment is played with
-  the stylus; a pad then moves a pointer over the window.
+  the stylus; a pad then moves a pointer over the window. With
+  `NDS_POINTER_BOTH_STICKS` the D-pad moves it too, slower;
+  `NDS_POINTER_ON_DEMAND` shows it only once the right stick moves, until the
+  D-pad or left stick is used or five seconds pass.
 - `NdsTitleHost.keep_moment`, `go_back`: moments of the running game kept in
   memory, for steps back of the player's (a line of dialogue). A copy takes
   about 3 ms, going back about 25; the latest 40 are held, sharing the pages
@@ -97,6 +106,8 @@ All in `runner/plugin_api/nds_title_plugin.h`:
   seconds, one after the other.
 - `NdsTitleHost.action_label`, `control_label`: what to press, for a hint,
   following the keyboard or pad in use.
+- `NdsTitleHost.pad_symbol` (`NDS_HOST_HAS_PAD_SYMBOLS`): the picture of a pad
+  button from such a label, in the player's style, to draw in a hint.
 
 The menu, its hints and the start window are set in Lato (SIL Open Font
 License 1.1), copied to `fonts/` beside the runner with its notice.

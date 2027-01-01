@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "input_actions.h"
+
 struct UiFont;
 struct UiCanvas;
 
@@ -57,7 +59,8 @@ public:
     void pointer_move(float x, float y);
     void pointer_down();  // at the last move
     void wheel(float notches);
-    void set_pad(bool pad);
+    // Whether a pad is in hand, and whose buttons the hints show.
+    void set_pad(bool pad, NdsPadStyle style = NdsPadStyle::Xbox);
     // The item chosen since the last call (kBack: back); 0: none.
     int take_action();
 
@@ -76,6 +79,7 @@ private:
     int selected_ = 0, scroll_ = 0, shown_ = 1;
     int action_ = 0;
     bool dirty_ = true, pad_ = false, over_ = false;
+    NdsPadStyle pad_style_ = NdsPadStyle::Xbox;
     std::vector<Hit> hits_;
     std::vector<uint32_t> picture_, surface_;
     int picture_w_ = 0, picture_h_ = 0;

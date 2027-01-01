@@ -13,11 +13,14 @@
 #include <utility>
 #include <vector>
 
+#include "pad_symbols.h"
 #include "stb_truetype.h"
 
 namespace ui {
 
-constexpr uint32_t kPanel = 0xF4171A20u;
+constexpr uint32_t kPanel = 0xFC171A20u;
+constexpr uint32_t kEdge = 0x38ECEAE4u;
+constexpr uint32_t kRule = 0xFF262A32u;
 constexpr uint32_t kSide = 0xFF101217u;
 constexpr uint32_t kText = 0xFFECEAE4u;
 constexpr uint32_t kDim = 0xFF9A9CA3u;
@@ -37,6 +40,13 @@ std::vector<uint32_t> read_picture(const std::string& path, int* w, int* h);
 std::vector<uint32_t> thumbnail(const uint32_t* pixels, int w, int h, int out_w, int* out_h);
 
 }  // namespace ui
+
+// A pad's button in a line of text (pad_symbols.h): its height and its width
+// with the room around it, for letters `px` high.
+inline float ui_symbol_height(float px) { return px * 1.3f; }
+inline float ui_symbol_advance(int cp, float px) {
+    return ui_symbol_height(px) * nds_pad_symbol_width(cp) + px * 0.1f;
+}
 
 struct UiFont {
     std::vector<unsigned char> data;
@@ -73,7 +83,7 @@ struct UiFont {
         int cp = ui::decode_utf8(&p);
         while (cp) {
             const int next = ui::decode_utf8(&p);
-            w += advance(cp, next, s);
+            w += nds_pad_symbol_char(cp) ? ui_symbol_advance(cp, px) : advance(cp, next, s);
             cp = next;
         }
         return w;
@@ -139,6 +149,16 @@ struct UiCanvas {
         rect(x, y + t, t, rh - 2 * t, c);
         rect(x + rw - t, y + t, t, rh - 2 * t, c);
     }
+    // A key of the keyboard: its name on a cap, its middle at `cy`. Its width.
+    float key_cap(UiFont& f, const std::string& name, float x, float cy, float size) {
+        const float kh = ui_symbol_height(size), tw = f.measure(name, size * 0.86f);
+        const float kw = std::max(kh, tw + size * 0.8f), r = kh * 0.24f;
+        const float line = std::max(1.0f, kh * 0.06f);
+        rect(x, cy - kh / 2, kw, kh, 0xFF8A8D94u, r);
+        rect(x + line, cy - kh / 2 + line, kw - 2 * line, kh - 2 * line, 0xFF262B34u, r - line);
+        text(f, name, x + (kw - tw) / 2, cy, size * 0.86f, ui::kText);
+        return kw;
+    }
     // One line, its middle at `cy`; cut with an ellipsis past `max_w`.
     float text(UiFont& f, const std::string& s, float x, float cy, float size,
                uint32_t c, float max_w = 1e9f) {
@@ -151,14 +171,26 @@ struct UiCanvas {
             shown += "\xE2\x80\xA6";
         }
         const float scale = f.scale(size);
-        int ascent = 0, descent = 0, gap = 0;
-        stbtt_GetFontVMetrics(&f.info, &ascent, &descent, &gap);
-        const int base = static_cast<int>(
-            std::lround(cy + (ascent + descent) * scale / 2));
+        // Centred by its capitals, which is what the eye goes by.
+        int x0 = 0, y0 = 0, x1 = 0, cap = 0;
+        stbtt_GetCodepointBox(&f.info, 'H', &x0, &y0, &x1, &cap);
+        const int base = static_cast<int>(std::lround(cy + cap * scale / 2));
         const char* p = shown.c_str();
         int cp = ui::decode_utf8(&p);
         while (cp) {
             const int next = ui::decode_utf8(&p);
+            if (nds_pad_symbol_char(cp)) {
+                const NdsPadSymbol& s = nds_pad_symbol_of_char(
+                    cp, static_cast<int>(std::lround(ui_symbol_height(size))));
+                const int sx = static_cast<int>(std::lround(x + size * 0.05f));
+                const int sy = static_cast<int>(std::lround(cy - s.h / 2.0f));
+                for (int j = 0; j < s.h; ++j)
+                    for (int i = 0; i < s.w; ++i)
+                        over(sx + i, sy + j, s.pixels[static_cast<size_t>(j) * s.w + i], 255);
+                x += ui_symbol_advance(cp, size);
+                cp = next;
+                continue;
+            }
             const UiFont::Glyph& g = f.glyph(cp, size);
             const int gx = static_cast<int>(std::lround(x)) + g.x0;
             for (int j = 0; j < g.h; ++j)

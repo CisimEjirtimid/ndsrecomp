@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "input_actions.h"
 #include "recomp_runtime_ui.h"
 
 struct UiFont;
@@ -94,6 +95,7 @@ public:
     void page(int direction);   // previous / next page
     void remove();              // delete the selected state
     void set_pad(bool pad);     // which device the hints name
+    void set_pad_style(NdsPadStyle style);  // and what that pad prints
     // Mouse, in window pixels.
     void pointer_move(float x, float y);
     void pointer_button(bool down);
@@ -169,6 +171,7 @@ private:
     bool chapters_ = false;
     bool open_ = false;
     bool pad_ = false;
+    NdsPadStyle pad_style_ = NdsPadStyle::Xbox;
     bool dirty_ = true;
     bool in_page_ = false;
     bool capturing_ = false;

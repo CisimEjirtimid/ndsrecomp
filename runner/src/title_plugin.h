@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "input_actions.h"
+
 struct NdsTitleAchievement;
 struct NdsTitlePlugin;
 
@@ -50,6 +52,8 @@ int nds_title_plugin_action_count();
 const NdsTitleAction* nds_title_plugin_action(int index);
 void nds_title_plugin_latch_actions(uint32_t held);
 void nds_title_plugin_set_action_labels(std::vector<std::string> labels, bool pad);
+// Whose buttons pad_symbol draws.
+void nds_title_plugin_set_pad_style(NdsPadStyle style);
 void nds_title_plugin_set_control_label(const std::string& id, std::string label, bool pad);
 // NDS_POINTER_*, as the plugin last asked.
 int nds_title_plugin_pad_pointer();

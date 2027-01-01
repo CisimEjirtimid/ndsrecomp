@@ -962,6 +962,11 @@ int main(int argc, char** argv) {
         if (nds_load_runtime_setting(cli_runtime_settings_path,
                                      "texture_pack", &value))
             frontend_options.texture_pack = value != "off";
+        if (nds_load_runtime_setting(cli_runtime_settings_path,
+                                     "pad_symbols", &value))
+            frontend_options.pad_symbols = value == "xbox" ? 1
+                                           : value == "playstation" ? 2
+                                           : value == "nintendo" ? 3 : 0;
         nds_load_runtime_setting(cli_runtime_settings_path, "window",
                                  &frontend_options.window_size);
         if (nds_load_runtime_setting(cli_runtime_settings_path, "volume",

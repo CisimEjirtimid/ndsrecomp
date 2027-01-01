@@ -1390,6 +1390,7 @@ constexpr const char* kRuntimeScreenGapSizeKey = "display.screen_gap_size";
 constexpr const char* kRuntimeFullscreenKey = "display.fullscreen";
 constexpr const char* kRuntimeResolutionKey = "display.internal_resolution";
 constexpr const char* kRuntimeVolumeKey = "audio.volume";
+constexpr const char* kRuntimePadSymbolsKey = "input.pad_symbols";
 constexpr const char* kRuntimeAutosaveKey = "game.autosave";
 // A title plugin's options, by its key.
 constexpr const char* kRuntimePluginPrefix = "plugin.";
@@ -1548,6 +1549,10 @@ int runtime_menu_get_value(void* context, const RecompRuntimeUiItem* item,
         *value_out = state->options->volume;
         return 1;
     }
+    if (std::strcmp(item->key, kRuntimePadSymbolsKey) == 0) {
+        *value_out = state->options->pad_symbols;
+        return 1;
+    }
     if (std::strcmp(item->key, kRuntimeAutosaveKey) == 0) {
         *value_out = state->options->autosave
             ? static_cast<int>(state->options->autosave_minutes) : -1;
@@ -1628,6 +1633,13 @@ int runtime_menu_set_value(void* context, const RecompRuntimeUiItem* item,
         state->options->texture_pack = value != 0;
         state->textures_changed = true;
         state->textures_chosen = true;
+        return 1;
+    }
+    if (std::strcmp(item->key, kRuntimePadSymbolsKey) == 0) {
+        static constexpr const char* kNames[] = {"auto", "xbox", "playstation", "nintendo"};
+        if (value < 0 || value > 3) return 0;
+        state->options->pad_symbols = static_cast<uint8_t>(value);
+        state->unsaved.push_back({"pad_symbols", kNames[value]});
         return 1;
     }
     if (std::strcmp(item->key, kRuntimeTextureSamplingKey) == 0) {
@@ -4137,6 +4149,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     bool lid_held = false, blow_held = false, pointer_toggle_held = false;
     bool pointer_flip = false;     // the player turned the pointer on or off
     int pointer_wanted = 0;
+    uint64_t pointer_called = 0;   // when the right stick last asked for it
     std::array<bool, NdsInputActions::kPadCodes> pad_axis_held{};
     uint64_t pointer_ticks = 0;
     auto publish_keys = [&]() {
@@ -4163,6 +4176,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     static const char* const runtime_texture_filter_choices[] = {
         "Original", "Smooth"};
     static const char* const runtime_off_on_choices[] = {"Off", "On"};
+    static const char* const runtime_pad_symbols_choices[] = {
+        "Automatic", "Xbox", "PlayStation", "Nintendo"};
     static const char* const runtime_texture_sampling_choices[] = {
         "Nearest", "Filtered"};
     static const char* const runtime_resolution_choices[] = {
@@ -4187,8 +4202,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
          RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, runtime_off_on_choices, 2,
          nullptr},
         {kRuntimeTextureSamplingKey, "Display", "Texture sampling",
-         "Nearest is the DS's own; Filtered smooths textures drawn smaller "
-         "or larger than their texels.",
+         "Nearest is the DS's own; Filtered is smoother.",
          RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, runtime_texture_sampling_choices,
          2, nullptr},
 #if !defined(NDS_PLATFORM_EXTENSION)
@@ -4196,6 +4210,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
          "Relative-mouse stylus and aim speed.",
          RECOMP_RUNTIME_UI_INT, 10, 400, 1, nullptr, 0, nullptr},
 #endif
+        {kRuntimePadSymbolsKey, "Input", "Button symbols",
+         "Automatic follows the controller in hand.",
+         RECOMP_RUNTIME_UI_CHOICE, 0, 3, 1, runtime_pad_symbols_choices, 4,
+         nullptr},
         {kRuntimeScreenGapKey, "Display", "Gap between screens",
          "Black space for the hinge.",
          RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, nullptr, 0, nullptr},
@@ -4635,12 +4653,17 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     };
     // Which pad is in hand, for what the hints call its buttons.
     auto pad_style = [&]() {
+        if (options.pad_symbols)
+            return static_cast<NdsPadStyle>(options.pad_symbols - 1);
         if (!controller) return NdsPadStyle::Xbox;
 #if defined(NDS_HAVE_SDL3)
         switch (SDL_GetGamepadType(controller)) {
         case SDL_GAMEPAD_TYPE_PS3:
         case SDL_GAMEPAD_TYPE_PS4:
         case SDL_GAMEPAD_TYPE_PS5: return NdsPadStyle::PlayStation;
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
         case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: return NdsPadStyle::Nintendo;
         default: return NdsPadStyle::Xbox;
         }
@@ -4654,11 +4677,14 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         }
 #endif
     };
-    auto binding_label = [&](const NdsInputAction& a, int column) -> std::string {
+    // `symbol`: a pad's button as its picture (pad_symbols.h), for the menu.
+    auto binding_label = [&](const NdsInputAction& a, int column,
+                             bool symbol = false) -> std::string {
         const int code = a.bind[column];
         if (!code) return {};
         if (column >= NdsInputActions::kKeyColumns)
-            return nds_pad_code_label(code, pad_style());
+            return symbol ? nds_pad_symbol_text(code, pad_style())
+                          : nds_pad_code_label(code, pad_style());
         const char* name = SDL_GetScancodeName(static_cast<SDL_Scancode>(code));
         return name && *name ? name : "Key " + std::to_string(code);
     };
@@ -4676,15 +4702,19 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             labels[a.index] = binding_label(a, a.bind[first] ? first : first + 1);
         }
         nds_title_plugin_set_action_labels(std::move(labels), pad_in_use);
+        nds_title_plugin_set_pad_style(pad_style());
     };
+    NdsPadStyle shown_pad_style = pad_style();
     auto refresh_bindings = [&]() {
+        shown_pad_style = pad_style();
         refresh_action_labels();
         if (!g_host_menu) return;
+        g_host_menu->set_pad_style(shown_pad_style);
         std::vector<HostMenuBinding> lines;
         for (const NdsInputAction& a : actions.all()) {
             HostMenuBinding line{a.section, a.label, {}};
             for (int c = 0; c < NdsInputActions::kColumns; ++c)
-                line.cells[c] = binding_label(a, c);
+                line.cells[c] = binding_label(a, c, true);
             lines.push_back(std::move(line));
         }
         g_host_menu->set_bindings(std::move(lines));
@@ -6007,6 +6037,22 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     sync_actions();
                 }
             }
+#if defined(NDS_HAVE_SDL3)
+            // Every pad is open; the one touched last is the player's.
+            if (event.type == SDL_CONTROLLERDEVICEADDED && controller)
+                SDL_OpenGamepad(event.gdevice.which);
+            if (event.type == SDL_CONTROLLERBUTTONDOWN && controller &&
+                event.gbutton.which && event.gbutton.which != controller_id) {
+                if (SDL_Gamepad* other = SDL_GetGamepadFromID(event.gbutton.which)) {
+                    controller = other;
+                    controller_id = event.gbutton.which;
+                    actions.release_pad();
+                    pad_axis_held.fill(false);
+                    sync_actions();
+                    refresh_bindings();
+                }
+            }
+#endif
             if (event.type == SDL_CONTROLLERDEVICEADDED && !controller) {
                 controller =
                     SDL_GameControllerOpen(sdl_controller_device_id(event));
@@ -6027,6 +6073,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 pad_axis_held.fill(false);
                 sync_actions();
                 set_pad_in_use(false);
+                // Another one plugged in takes its place.
+                controller = open_first_controller();
+                if (controller) controller_id = sdl_controller_id(controller);
+                refresh_bindings();
                 // Pad-held Prime actions must not survive the device; the
                 // keyboard/mouse can re-press theirs on the next event.
                 clear_mph_prime_controls();
@@ -6354,6 +6404,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         mph_pad_frame_x = 0;
         mph_pad_frame_y = 0;
         if (capture_until && SDL_GetPerformanceCounter() >= capture_until) end_capture();
+        if (pad_style() != shown_pad_style) refresh_bindings();
         if (screenshot_wanted) {
             screenshot_wanted = false;
             if (!runtime_menu_open()) take_screenshot();
@@ -6392,11 +6443,24 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             // The pointer: where the title is played with the stylus, or as
             // the player asks.
             const int wanted = nds_title_plugin_pad_pointer();
-            if (wanted != pointer_wanted) pointer_flip = false;
+            if (wanted != pointer_wanted) {
+                pointer_flip = false;
+                pointer_called = 0;
+            }
             pointer_wanted = wanted;
+            bool pointer_due = wanted != NDS_POINTER_NONE;
+            if (wanted == NDS_POINTER_ON_DEMAND) {
+                const uint64_t now = SDL_GetPerformanceCounter();
+                if (std::hypot(axis(2), axis(3)) > 0.3f) pointer_called = now;
+                else if (std::hypot(lx, ly) > 0.5f ||
+                         (actions.ds_keys(true) & 0xF0u) ||
+                         now - pointer_called > 5 * frequency)
+                    pointer_called = 0;
+                pointer_due = pointer_called != 0;
+            }
             const bool pointer = pad_in_use && !menu_open && !presentation.separate &&
                                  !virtual_stylus_active() && !mph_prime_controls_available &&
-                                 (wanted != NDS_POINTER_NONE) != pointer_flip;
+                                 pointer_due != pointer_flip;
             const uint64_t ticks = SDL_GetPerformanceCounter();
             const float seconds = std::min(
                 0.05f, static_cast<float>(ticks - pointer_ticks) / static_cast<float>(frequency));
@@ -6420,6 +6484,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 if (wanted == NDS_POINTER_BOTH_STICKS) {
                     px += lx;
                     py += ly;
+                    // The D-pad too, slower: to settle on something small.
+                    if (lx == 0.0f && ly == 0.0f) {
+                        const uint16_t dpad = controller_pressed;
+                        px += 0.45f * ((dpad >> 4 & 1) - (dpad >> 5 & 1));
+                        py += 0.45f * ((dpad >> 7 & 1) - (dpad >> 6 & 1));
+                    }
                     lx = ly = 0.0f;
                 }
                 const float m = std::min(1.0f, std::sqrt(px * px + py * py));

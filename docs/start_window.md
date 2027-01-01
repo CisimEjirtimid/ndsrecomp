@@ -29,7 +29,8 @@ its config. SDL3 builds only.
 - When the game stops with an error, the window comes back with the reason
   and the log. When it closes normally, so does the window.
 
-Keyboard, mouse and a gamepad all work. Choices are kept in
+Keyboard, mouse and a gamepad all work (its buttons drawn as the pad prints
+them). Choices are kept in
 `<data>/start.txt`.
 
 ## For a title
