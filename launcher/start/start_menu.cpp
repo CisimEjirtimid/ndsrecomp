@@ -120,9 +120,10 @@ void Menu::wheel(float notches) {
     dirty_ = true;
 }
 
-void Menu::set_pad(bool pad) {
-    if (pad == pad_) return;
+void Menu::set_pad(bool pad, NdsPadStyle style) {
+    if (pad == pad_ && (!pad || style == pad_style_)) return;
     pad_ = pad;
+    pad_style_ = style;
     dirty_ = true;
 }
 
@@ -229,7 +230,9 @@ const std::vector<uint32_t>& Menu::render(int w, int h) {
         c.text(*regular_, l, x, ny, 17 * u, ui::kDim, room);
         ny += 22 * u;
     }
-    c.text(*regular_, pad_ ? "A  select     B  back" : "Enter  select     Esc  back", x,
+    c.text(*regular_, pad_ ? nds_pad_symbol_text(1, pad_style_) + "  select     " +
+                               nds_pad_symbol_text(2, pad_style_) + "  back"
+                         : std::string("Enter  select     Esc  back"), x,
            h - 26 * u, 16 * u, ui::kFaint, room);
     if (!picture_.empty() && !caption_.empty()) {
         const float tw = regular_->measure(caption_, 18 * u);

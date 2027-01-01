@@ -348,6 +348,11 @@ void HostMenu::set_pad(bool pad) {
     pad_ = pad;
 }
 
+void HostMenu::set_pad_style(NdsPadStyle style) {
+    if (style != pad_style_) dirty_ = true;
+    pad_style_ = style;
+}
+
 void HostMenu::page(int direction) {
     const int n = static_cast<int>(entries_.size());
     int at = entry_;
@@ -576,15 +581,18 @@ void HostMenu::draw(Canvas& c) {
     const float u = std::min(panel_h_ / 820.0f, panel_w_ / 1230.0f);
     const float w = static_cast<float>(panel_w_), h = static_cast<float>(panel_h_);
     const float side = 270 * u, radius = 14 * u;
-    c.rect(0, 0, w, h, kPanel, radius);
-    c.rect(0, 0, side, h, kSide, radius);
-    c.rect(side - radius, 0, radius, h, kSide);
+    const float edge = std::max(1.0f, std::round(u));
+    c.rect(0, 0, w, h, kEdge, radius);
+    c.rect(edge, edge, w - 2 * edge, h - 2 * edge, kPanel, radius - edge);
+    c.rect(edge, edge, side, h - 2 * edge, kSide, radius - edge);
+    c.rect(side - radius, edge, radius + edge, h - 2 * edge, kSide);
 
-    // A long name takes two lines, broken at a space.
+    // A long name takes two lines, broken after a colon or else at a space.
     std::string name = config_->title ? config_->title : "", rest;
     const float room = side - 44 * u;
     if (bold_->measure(name, 27 * u) > room) {
         size_t cut = name.rfind(' ');
+        if (const size_t colon = name.find(": "); colon != std::string::npos) cut = colon + 1;
         while (cut != std::string::npos && cut > 0 &&
                bold_->measure(name.substr(0, cut), 27 * u) > room)
             cut = name.rfind(' ', cut - 1);
@@ -593,10 +601,10 @@ void HostMenu::draw(Canvas& c) {
             name.resize(cut);
         }
     }
-    c.text(*bold_, name, 28 * u, 46 * u, 27 * u, kText, room);
+    c.text(*bold_, name, 30 * u, 46 * u, 27 * u, kText, room);
     float y = 92 * u;
     if (!rest.empty()) {
-        c.text(*bold_, rest, 28 * u, 78 * u, 27 * u, kText, room);
+        c.text(*bold_, rest, 30 * u, 78 * u, 27 * u, kText, room);
         y += 28 * u;
     }
     const float line = 50 * u;
@@ -623,7 +631,7 @@ void HostMenu::draw(Canvas& c) {
     const float px = side + 40 * u, pw = w - side - 80 * u;
     const float footer = 58 * u;
     if (e.kind != Entry::Action)
-        c.text(*bold_, e.label, px, 46 * u, 27 * u, kText, pw);
+        c.text(*bold_, e.label, px + 6 * u, 46 * u, 27 * u, kText, pw);
     if (e.kind == Entry::Section) draw_rows(c, e, px, 92 * u, pw, h - 92 * u - footer);
     else if (e.kind == Entry::Controls) draw_controls(c, px, 84 * u, pw, h - 84 * u - footer);
     else if (reading(e)) draw_achievements(c, e, px, 84 * u, pw, h - 84 * u - footer);
@@ -631,15 +639,41 @@ void HostMenu::draw(Canvas& c) {
     else c.text(*regular_, e.item->description ? e.item->description : "", px, 46 * u,
                 21 * u, kDim, pw);
 
-    std::string hint = pad_ ? "A  select     B  back     LB / RB  page"
-                            : "Enter  select     Backspace  back     Esc  close";
-    if (in_page_ && card_page())
-        hint += pad_ ? "     X  delete" : "     Del  delete";
-    if (in_page_ && e.kind == Entry::Controls)
-        hint = capturing_ ? (column_ < 2 ? "Press the new key     Esc  cancel"
-                                         : "Press the new button     Esc  cancel")
-                          : hint + (pad_ ? "     X  clear" : "     Del  clear");
-    c.text(*regular_, hint, px, h - footer / 2, 17 * u, kFaint, pw);
+    auto button = [&](const char* name) {
+        return nds_pad_symbol_text(nds_pad_code_from_name(name), pad_style_);
+    };
+    // What the buttons or keys do here, each after its picture.
+    struct Help {
+        std::vector<std::string> keys;
+        const char* what;
+    };
+    std::vector<Help> help;
+    const auto add = [&](const char* pad, const char* key, const char* what) {
+        help.push_back({{pad_ ? button(pad) : std::string(key)}, what});
+    };
+    const bool controls = in_page_ && e.kind == Entry::Controls;
+    if (controls && capturing_) {
+        help.push_back({{}, column_ < 2 ? "Press the new key" : "Press the new button"});
+        help.push_back({{"Esc"}, "cancel"});
+    } else {
+        add("a", "Enter", "select");
+        add("b", "Backspace", "back");
+        if (pad_) help.push_back({{button("leftshoulder"), button("rightshoulder")}, "page"});
+        else help.push_back({{"Esc"}, "close"});
+        if (in_page_ && card_page()) add("x", "Del", "delete");
+        if (controls) add("x", "Del", "clear");
+    }
+    c.rect(px + 6 * u, h - footer, pw - 12 * u, edge, kRule);
+    float hx = px + 6 * u;
+    const float hy = h - footer / 2;
+    for (const Help& item : help) {
+        for (const std::string& key : item.keys) {
+            if (pad_ && !(controls && capturing_)) hx = c.text(*regular_, key, hx, hy, 18 * u, kText);
+            else hx += c.key_cap(*bold_, key, hx, hy, 17 * u);
+            hx += 7 * u;
+        }
+        hx = c.text(*regular_, item.what, hx, hy, 17 * u, kDim) + 24 * u;
+    }
 }
 
 void HostMenu::draw_rows(Canvas& c, const Entry& e, float x, float y, float w, float h) {
@@ -656,6 +690,8 @@ void HostMenu::draw_rows(Canvas& c, const Entry& e, float x, float y, float w, f
                            mouse_y_ < r.y + r.h;
         if (selected || hover)
             c.rect(r.x, r.y, r.w, r.h, selected ? kSelected : kHover, 8 * u);
+        else if (i + 1 < n && !(in_page_ && i + 1 == row_))
+            c.rect(x + 6 * u, ry + line - 4 * u, w - 12 * u, std::max(1.0f, std::round(u)), kRule);
         if (selected) c.rect(r.x, r.y + 12 * u, 4 * u, r.h - 24 * u, kAccent, 2 * u);
         const float control = 330 * u, cx = x + w - control, mid = r.y + r.h / 2;
         c.text(*regular_, item->label, x + 6 * u, mid - 12 * u, 21 * u, kText,
@@ -886,15 +922,17 @@ HostMenu::Surface HostMenu::render_toast(int window_w, int window_h) {
         const bool two = !toast_detail_.empty();
         const float wide = std::max(two ? bold_->measure(toast_, size) : regular_->measure(toast_, size),
                                     two ? regular_->measure(toast_detail_, 19 * u) : 0.0f);
-        toast_w_ = static_cast<int>(std::min(window_w * 0.9f, wide + (two ? 64 : 48) * u));
+        toast_w_ = static_cast<int>(std::min(window_w * 0.9f, wide + 50 * u));
         toast_h_ = static_cast<int>((two ? 84 : 52) * u);
         toast_surface_.assign(static_cast<size_t>(toast_w_) * toast_h_, 0u);
         Canvas c{toast_surface_.data(), toast_w_, toast_h_};
-        c.rect(0, 0, static_cast<float>(toast_w_), static_cast<float>(toast_h_), 0xE6171A20u, 12 * u);
+        const float edge = std::max(1.0f, std::round(u)), tw = static_cast<float>(toast_w_),
+                    th = static_cast<float>(toast_h_);
+        c.rect(0, 0, tw, th, kEdge, 12 * u);
+        c.rect(edge, edge, tw - 2 * edge, th - 2 * edge, 0xF4171A20u, 12 * u - edge);
         if (two) {
-            c.rect(16 * u, 16 * u, 5 * u, toast_h_ - 32 * u, kAccent, 2 * u);
-            c.text(*bold_, toast_, 36 * u, 29 * u, size, kText, toast_w_ - 52 * u);
-            c.text(*regular_, toast_detail_, 36 * u, 57 * u, 19 * u, kDim, toast_w_ - 52 * u);
+            c.text(*bold_, toast_, 24 * u, 30 * u, size, kAccent, toast_w_ - 48 * u);
+            c.text(*regular_, toast_detail_, 24 * u, 57 * u, 19 * u, kText, toast_w_ - 48 * u);
         } else {
             c.text(*regular_, toast_, 24 * u, toast_h_ / 2.0f, size, kText, toast_w_ - 40 * u);
         }

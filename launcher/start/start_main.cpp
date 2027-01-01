@@ -40,6 +40,20 @@ extern char** environ;
 
 namespace {
 
+// What the pad `id` prints on its buttons.
+NdsPadStyle pad_style(SDL_JoystickID id) {
+    switch (SDL_GetGamepadTypeForID(id)) {
+    case SDL_GAMEPAD_TYPE_PS3:
+    case SDL_GAMEPAD_TYPE_PS4:
+    case SDL_GAMEPAD_TYPE_PS5: return NdsPadStyle::PlayStation;
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return NdsPadStyle::Nintendo;
+    default: return NdsPadStyle::Xbox;
+    }
+}
+
 using namespace start;
 
 void message_box(const char* title, const std::string& text) {
@@ -880,7 +894,7 @@ void App::handle(const SDL_Event& e) {
         break;
     case SDL_EVENT_GAMEPAD_ADDED: SDL_OpenGamepad(e.gdevice.which); break;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-        menu_.set_pad(true);
+        menu_.set_pad(true, pad_style(e.gbutton.which));
         switch (e.gbutton.button) {
         case SDL_GAMEPAD_BUTTON_DPAD_UP: menu_.input(Input::Up); break;
         case SDL_GAMEPAD_BUTTON_DPAD_DOWN: menu_.input(Input::Down); break;
@@ -900,7 +914,7 @@ void App::handle(const SDL_Event& e) {
             stick_ = false;
         } else if (!stick_ && std::abs(e.gaxis.value) > 18000) {
             stick_ = true;
-            menu_.set_pad(true);
+            menu_.set_pad(true, pad_style(e.gaxis.which));
             menu_.input(e.gaxis.value < 0 ? Input::Up : Input::Down);
         }
         break;

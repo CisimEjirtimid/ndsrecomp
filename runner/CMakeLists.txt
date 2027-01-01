@@ -850,6 +850,7 @@ add_executable(nds_runner
     src/frontend.cpp
     src/host_menu.cpp
     src/ui_canvas.cpp
+    src/pad_symbols.cpp
     src/input_actions.cpp
     src/cpu_render_handoff.cpp
     src/main.cpp
@@ -1226,6 +1227,8 @@ if(NDS_SDL_BACKEND STREQUAL "SDL3")
         "${NDS_START_DIR}/start_menu.cpp"
         "${NDS_START_DIR}/start_files.cpp"
         src/ui_canvas.cpp
+        src/pad_symbols.cpp
+        src/input_actions.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support/sha1.cpp)
     target_include_directories(nds_start PRIVATE src
         ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support
@@ -1824,7 +1827,9 @@ ndsrecomp_link_tomlpp(frontend_config_test)
   endif()
 
   add_executable(host_menu_test tests/host_menu_test.cpp src/host_menu.cpp
-      src/ui_canvas.cpp)
+      src/ui_canvas.cpp
+      src/pad_symbols.cpp
+      src/input_actions.cpp)
   target_include_directories(host_menu_test PRIVATE src vendor/stb
       "${NDS_RECOMP_UI_ROOT}/src" "${NDS_RECOMP_UI_ROOT}/src/common"
       "${NDS_RECOMP_UI_ROOT}/src/third_party")
@@ -1832,6 +1837,8 @@ ndsrecomp_link_tomlpp(frontend_config_test)
       ${CMAKE_CURRENT_SOURCE_DIR}/../launcher/start/start_files.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/../launcher/start/start_menu.cpp
       src/ui_canvas.cpp
+      src/pad_symbols.cpp
+      src/input_actions.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support/sha1.cpp)
   target_include_directories(start_files_test PRIVATE src
       ${CMAKE_CURRENT_SOURCE_DIR}/../launcher/start
@@ -1843,6 +1850,10 @@ ndsrecomp_link_tomlpp(frontend_config_test)
   add_executable(input_actions_test tests/input_actions_test.cpp src/input_actions.cpp)
   target_include_directories(input_actions_test PRIVATE src)
   add_test(NAME input_actions_test COMMAND input_actions_test)
+  add_executable(pad_symbols_test tests/pad_symbols_test.cpp src/pad_symbols.cpp
+      src/input_actions.cpp)
+  target_include_directories(pad_symbols_test PRIVATE src)
+  add_test(NAME pad_symbols_test COMMAND pad_symbols_test)
   add_test(NAME host_menu_test COMMAND host_menu_test
       "${NDS_RECOMP_UI_ROOT}/assets/common/fonts/LatoLatin-Regular.ttf")
 

@@ -12,6 +12,7 @@
 #include "gpu2d.h"
 #include "gpu3d.h"
 #include "io.h"
+#include "pad_symbols.h"
 #include "runtime_arm.h"
 #include "vram.h"
 #include "nds_title_plugin.h"
@@ -36,6 +37,7 @@ uint32_t g_actions_pressed = 0;  // since the last VBlank
 std::atomic<int> g_pad_pointer{0};
 std::vector<std::string> g_action_labels;
 bool g_action_labels_pad = false;
+NdsPadStyle g_pad_style = NdsPadStyle::Xbox;
 std::map<std::string, std::pair<std::string, bool>> g_control_labels;
 
 uint32_t host_read(uint32_t addr, void* dst, uint32_t len) {
@@ -171,6 +173,17 @@ int host_control_label(const char* id, char* out, size_t cap, int* pad) {
     return 1;
 }
 
+int host_pad_symbol(const char* label, int height, uint32_t* out, size_t cap, int* width) {
+    const int code = nds_pad_code_from_label(label ? label : "", g_pad_style);
+    if (!nds_pad_symbol_known(code, g_pad_style) || height < 4 || height > 512) return 0;
+    const NdsPadSymbol& s = nds_pad_symbol(code, g_pad_style, height);
+    if (width) *width = s.w;
+    if (!out) return 1;
+    if (cap < s.pixels.size()) return 0;
+    std::copy(s.pixels.begin(), s.pixels.end(), out);
+    return 1;
+}
+
 const NdsTitleHost kHost = {NDS_TITLE_PLUGIN_ABI, host_read, host_frame,
                             host_log, host_write, host_capture_layers,
                             host_layers, host_set_view_roll,
@@ -180,7 +193,7 @@ const NdsTitleHost kHost = {NDS_TITLE_PLUGIN_ABI, host_read, host_frame,
                             host_frame_polygons, host_action_label,
                             host_control_label, host_keep_moment,
                             host_go_back, host_notify,
-                            host_keep_chapter};
+                            host_keep_chapter, host_pad_symbol};
 
 }  // namespace
 
@@ -292,6 +305,8 @@ void nds_title_plugin_set_action_labels(std::vector<std::string> labels, bool pa
     g_action_labels = std::move(labels);
     g_action_labels_pad = pad;
 }
+
+void nds_title_plugin_set_pad_style(NdsPadStyle style) { g_pad_style = style; }
 
 void nds_title_plugin_set_control_label(const std::string& id, std::string label, bool pad) {
     g_control_labels[id] = {std::move(label), pad};
