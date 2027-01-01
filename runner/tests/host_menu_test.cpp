@@ -190,6 +190,16 @@ int main(int argc, char** argv) {
     m.remove();
     r = m.take_request();
     expect(r.kind == HostMenuRequest::Unbind && r.slot == 1 && r.column == 1, "and to clear");
+    // Sections given in turns are shown as one each; a request still names the
+    // action by its place in the list given.
+    std::vector<HostMenuBinding> turns = lines;
+    for (size_t i = 0; i < turns.size(); ++i) turns[i].section = i % 2 ? "Talk" : "Walk";
+    m.set_bindings(turns);
+    press(m, Accept);
+    expect(m.take_request().slot == 2, "the second row is the section's second action");
+    m.remove();
+    expect(m.take_request().slot == 2, "and the one cleared");
+    m.set_bindings(lines);
     for (int i = 0; i < 40; ++i) press(m, Down);
     expect(m.render(1600, 900).pixels, "scrolls to the end");
     press(m, Accept);

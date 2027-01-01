@@ -108,7 +108,15 @@ void HostMenu::set_slots(std::vector<HostMenuSlot> slots) {
 
 void HostMenu::set_bindings(std::vector<HostMenuBinding> bindings) {
     const bool pages = bindings.empty() != bindings_.empty();
-    bindings_ = std::move(bindings);
+    // A section's actions together, in whatever order they were given; a
+    // request names one by its place in that order.
+    bindings_.clear();
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        bindings[i].index = static_cast<unsigned>(i);
+        auto at = bindings_.end();
+        while (at != bindings_.begin() && (at - 1)->section != bindings[i].section) --at;
+        bindings_.insert(at == bindings_.begin() ? bindings_.end() : at, std::move(bindings[i]));
+    }
     if (pages && config_) refresh_entries();
     dirty_ = true;
 }
@@ -152,7 +160,7 @@ void HostMenu::run_cell() {
         if (confirm("reset")) request_ = {HostMenuRequest::ResetBindings, 0, 0};
         return;
     }
-    request_ = {HostMenuRequest::Bind, static_cast<unsigned>(row_), column_};
+    request_ = {HostMenuRequest::Bind, bindings_[row_].index, column_};
 }
 
 void HostMenu::open() {
@@ -328,7 +336,7 @@ void HostMenu::remove() {
         return;
     if (entries_[entry_].kind == Entry::Controls) {
         if (row_ < static_cast<int>(bindings_.size()))
-            request_ = {HostMenuRequest::Unbind, static_cast<unsigned>(row_), column_};
+            request_ = {HostMenuRequest::Unbind, bindings_[row_].index, column_};
         return;
     }
     const auto list = cards();
@@ -630,14 +638,13 @@ void HostMenu::draw(Canvas& c) {
     const Entry& e = entries_[entry_];
     const float px = side + 40 * u, pw = w - side - 80 * u;
     const float footer = 58 * u;
-    if (e.kind != Entry::Action)
-        c.text(*bold_, e.label, px + 6 * u, 46 * u, 27 * u, kText, pw);
+    c.text(*bold_, e.label, px + 6 * u, 46 * u, 27 * u, kText, pw);
     if (e.kind == Entry::Section) draw_rows(c, e, px, 92 * u, pw, h - 92 * u - footer);
     else if (e.kind == Entry::Controls) draw_controls(c, px, 84 * u, pw, h - 84 * u - footer);
     else if (reading(e)) draw_achievements(c, e, px, 84 * u, pw, h - 84 * u - footer);
-    else if (e.kind != Entry::Action) draw_cards(c, e, px, 84 * u, pw, h - 84 * u - footer);
-    else c.text(*regular_, e.item->description ? e.item->description : "", px, 46 * u,
-                21 * u, kDim, pw);
+    else if (e.kind != Entry::Action) draw_cards(c, e, px + 6 * u, 84 * u, pw - 12 * u, h - 84 * u - footer);
+    else c.text(*regular_, e.item->description ? e.item->description : "",
+                px + 6 * u, 92 * u, 20 * u, kDim, pw - 12 * u);
 
     auto button = [&](const char* name) {
         return nds_pad_symbol_text(nds_pad_code_from_name(name), pad_style_);
@@ -694,9 +701,10 @@ void HostMenu::draw_rows(Canvas& c, const Entry& e, float x, float y, float w, f
             c.rect(x + 6 * u, ry + line - 4 * u, w - 12 * u, std::max(1.0f, std::round(u)), kRule);
         if (selected) c.rect(r.x, r.y + 12 * u, 4 * u, r.h - 24 * u, kAccent, 2 * u);
         const float control = 330 * u, cx = x + w - control, mid = r.y + r.h / 2;
-        c.text(*regular_, item->label, x + 6 * u, mid - 12 * u, 21 * u, kText,
+        const bool two = item->description && *item->description;
+        c.text(*regular_, item->label, x + 6 * u, two ? mid - 12 * u : mid, 21 * u, kText,
                w - control - 24 * u);
-        c.text(*regular_, item->description ? item->description : "", x + 6 * u, mid + 14 * u,
+        c.text(*regular_, two ? item->description : "", x + 6 * u, mid + 14 * u,
                16 * u, kDim, w - control - 24 * u);
         const std::string shown = value_text(item);
         if (item->type == RECOMP_RUNTIME_UI_BOOL) {
@@ -741,7 +749,9 @@ void HostMenu::draw_controls(Canvas& c, float x, float y, float w, float h) {
     // Headings over the columns, then as many lines as fit.
     static constexpr const char* kHead[4] = {"Key", "Key 2", "Pad", "Pad 2"};
     for (int k = 0; k < 4; ++k)
-        c.text(*regular_, kHead[k], cx + k * (cw + gap) + 8 * u, y + 8 * u, 17 * u, kDim, cw);
+        c.text(*regular_, kHead[k],
+               cx + k * (cw + gap) + (cw - regular_->measure(kHead[k], 17 * u)) / 2, y + 8 * u,
+               17 * u, kDim, cw);
     y += 28 * u;
     h -= 28 * u;
     const int n = static_cast<int>(bindings_.size());
@@ -753,17 +763,17 @@ void HostMenu::draw_controls(Canvas& c, float x, float y, float w, float h) {
         const int at = control_line(i);
         if (i < n && (i == 0 || bindings_[i].section != bindings_[i - 1].section) &&
             shown(at - 1))
-            c.text(*bold_, bindings_[i].section, x, y + (at - 1 - scroll_) * line + line * 0.6f,
+            c.text(*bold_, bindings_[i].section, x + 6 * u, y + (at - 1 - scroll_) * line + line * 0.6f,
                    18 * u, kAccent, w);
         if (!shown(at)) continue;
         const float ry = y + (at - scroll_) * line, mid = ry + (line - 4 * u) / 2;
         const bool selected = in_page_ && i == row_;
         if (i == n) {
             const float bw = 300 * u;
-            hits_.push_back({Hit::Cell, i, x, ry, bw, line - 4 * u, 0});
-            c.rect(x, ry, bw, line - 4 * u, selected ? kControlOn : kControl, 8 * u);
+            hits_.push_back({Hit::Cell, i, x + 6 * u, ry, bw, line - 4 * u, 0});
+            c.rect(x + 6 * u, ry, bw, line - 4 * u, selected ? kControlOn : kControl, 8 * u);
             const bool ask = confirm_ == "reset";
-            c.text(*regular_, ask ? "Press again to reset" : "Reset all controls", x + 16 * u, mid,
+            c.text(*regular_, ask ? "Press again to reset" : "Reset all controls", x + 22 * u, mid,
                    19 * u, ask ? kAccent : kText, bw - 24 * u);
             continue;
         }
@@ -806,11 +816,11 @@ void HostMenu::draw_achievements(Canvas& c, const Entry& e, float x, float y, fl
                                   : std::to_string(earned) + " of " + std::to_string(n);
     if (e.kind == Entry::Account) {
         c.text(*regular_, "Those you have earned. The others stay hidden, as they can give away the story.",
-               x, y + 8 * u, 17 * u, kDim, w);
+               x + 6 * u, y + 8 * u, 17 * u, kDim, w - 12 * u);
         y += 34 * u;
         h -= 34 * u;
     }
-    c.text(*regular_, total, x + w - regular_->measure(total, 20 * u), 46 * u, 20 * u, kDim);
+    c.text(*regular_, total, x + w - 6 * u - regular_->measure(total, 20 * u), 46 * u, 20 * u, kDim);
     lines_shown_ = std::max(1, static_cast<int>(h / line));
     scroll_ = std::clamp(scroll_, 0, std::max(0, n - lines_shown_));
     for (int i = scroll_; i < std::min(n, scroll_ + lines_shown_); ++i) {
@@ -832,12 +842,12 @@ void HostMenu::draw_achievements(Canvas& c, const Entry& e, float x, float y, fl
         c.text(*regular_, a.title, tx, mid - 12 * u, 20 * u, a.earned ? kText : kDim, room);
         c.text(*regular_, a.detail, tx, mid + 13 * u, 16 * u, a.earned ? kDim : kFaint, room);
         if (a.earned) {
-            c.text(*regular_, a.when, x + w - 10 * u - regular_->measure(a.when, 17 * u), mid,
+            c.text(*regular_, a.when, x + w - 6 * u - regular_->measure(a.when, 17 * u), mid,
                    17 * u, kDim);
         } else if (a.need > 1) {
             const std::string text = std::to_string(a.have) + " / " + std::to_string(a.need);
             const float tw = regular_->measure(text, 17 * u), bw = 100 * u, bh = 6 * u;
-            c.text(*regular_, text, x + w - 10 * u - tw, mid, 17 * u, kDim);
+            c.text(*regular_, text, x + w - 6 * u - tw, mid, 17 * u, kDim);
             const float bx = x + w - right, t = std::clamp(a.have / float(a.need), 0.0f, 1.0f);
             c.rect(bx, mid - bh / 2, bw, bh, kControl, bh / 2);
             if (t > 0) c.rect(bx, mid - bh / 2, std::max(bh, bw * t), bh, kAccent, bh / 2);

@@ -40,6 +40,7 @@ struct HostMenuBinding {
     std::string section;
     std::string label;
     std::array<std::string, 4> cells;
+    unsigned index = 0;  // where it was in the list given (set_bindings)
 };
 
 // One line of the Achievements page.
