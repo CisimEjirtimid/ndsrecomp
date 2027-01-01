@@ -1,6 +1,7 @@
 #include "start_menu.h"
 
 #include <algorithm>
+#include <tuple>
 
 #include "ui_canvas.h"
 
@@ -230,10 +231,15 @@ const std::vector<uint32_t>& Menu::render(int w, int h) {
         c.text(*regular_, l, x, ny, 17 * u, ui::kDim, room);
         ny += 22 * u;
     }
-    c.text(*regular_, pad_ ? nds_pad_symbol_text(1, pad_style_) + "  select     " +
-                               nds_pad_symbol_text(2, pad_style_) + "  back"
-                         : std::string("Enter  select     Esc  back"), x,
-           h - 26 * u, 16 * u, ui::kFaint, room);
+    // What the buttons or keys do, as in the runner's menu.
+    float hx = x;
+    for (const auto& [button, key, what] :
+         {std::tuple{1, "Enter", "select"}, std::tuple{2, "Esc", "back"}}) {
+        const float hy = h - 28 * u;
+        if (pad_) hx = c.text(*regular_, nds_pad_symbol_text(button, pad_style_), hx, hy, 18 * u, ui::kText);
+        else hx += c.key_cap(*bold_, key, hx, hy, 16 * u);
+        hx = c.text(*regular_, what, hx + 7 * u, hy, 16 * u, ui::kDim) + 24 * u;
+    }
     if (!picture_.empty() && !caption_.empty()) {
         const float tw = regular_->measure(caption_, 18 * u);
         c.rect(panel + 20 * u, h - 56 * u, tw + 28 * u, 36 * u, 0xC0101217u, 6 * u);
