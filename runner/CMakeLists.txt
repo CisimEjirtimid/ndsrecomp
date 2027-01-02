@@ -1462,6 +1462,20 @@ if(NDS_SDL_BACKEND STREQUAL "SDL3")
         NDS_HAVE_SDL3=1
         NDS_SDL_BACKEND_NAME="SDL3")
     target_link_libraries(nds_runner PRIVATE SDL3::SDL3)
+    if(MINGW)
+        # Beside the runner, so that it starts without MinGW on PATH.
+        get_filename_component(NDS_MINGW_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        set(NDS_RUNTIME_DLLS)
+        foreach(dll libgcc_s_seh-1 libstdc++-6 libwinpthread-1)
+            if(EXISTS "${NDS_MINGW_BIN}/${dll}.dll")
+                list(APPEND NDS_RUNTIME_DLLS "${NDS_MINGW_BIN}/${dll}.dll")
+            endif()
+        endforeach()
+        add_custom_command(TARGET nds_runner POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:SDL3::SDL3> ${NDS_RUNTIME_DLLS} $<TARGET_FILE_DIR:nds_runner>
+            VERBATIM)
+    endif()
 elseif(NDS_SDL_BACKEND STREQUAL "SDL2")
     find_package(SDL2 CONFIG REQUIRED)
     if(NOT TARGET SDL2::SDL2)

@@ -57,6 +57,14 @@ NdsPadStyle pad_style(SDL_JoystickID id) {
 
 using namespace start;
 
+// Its end, which says more than its beginning, when it is long.
+std::string short_path(const fs::path& path) {
+    const std::string whole = to_utf8(path);
+    if (whole.size() <= 50) return whole;
+    const fs::path end = path.parent_path().filename() / path.filename();
+    return "\xE2\x80\xA6" + to_utf8((fs::path("/") / end).make_preferred());
+}
+
 void message_box(const char* title, const std::string& text) {
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, text.c_str(), nullptr);
 }
@@ -65,6 +73,16 @@ void message_box(const char* title, const std::string& text) {
 // each other's.
 class Lock {
 public:
+    Lock() = default;
+    Lock(const Lock&) = delete;
+    Lock& operator=(const Lock&) = delete;
+    ~Lock() {
+#if defined(_WIN32)
+        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+#else
+        if (fd_ >= 0) close(fd_);
+#endif
+    }
     bool take(const fs::path& file) {
         std::error_code ec;
         fs::create_directories(file.parent_path(), ec);
@@ -197,13 +215,13 @@ enum Action {
     kImport, kExport, kFolder, kLog, kHome,
     kProfiles, kNew, kCopy, kRename, kDelete,  // the profiles page
     kNamed, kDeleteNow,                        // and those it opens
-    kGames,
+    kGames, kFind, kMove,
     kRetro, kRetroLogin, kRetroNext, kRetroLogout,  // RetroAchievements
     kChoose = 100,   // + File
     kRestore = 200,  // + backup
     kProfile = 300,  // + its number
     kGame = 100000,  // + its index
-    kStates = 200000, kLibrary,  // the savestates pages
+    kStates = 200000,  // the savestates
     kState = 300000,   // + its index in the page's list
     kGroup = 400000,   // + its index
 };
@@ -213,15 +231,19 @@ public:
     int run(const fs::path& config_path);
 
 private:
-    enum class View { Games, Home, States, Library, Group, Files, Save, Profiles, Name, Delete, Message,
+    enum class View { Setup, Games, Home, States, Group, Files, Save, Profiles, Name, Delete, Message,
                       Retro, RetroUser, RetroPassword, RetroWait };
 
+    bool open_library();
     void use_game(int index);
     void check_files();
+    void show_setup();
+    void find(const fs::path& folder);
+    void move(const fs::path& folder);
+    void show_start();
     void show_games();
     void show_home(bool keep = false);
     void show_states();
-    void show_library();
     void show_group(int index);
     void add_states(Page* page);
     void show_state_picture();
@@ -255,6 +277,7 @@ private:
     int take_other_game(const fs::path& path);
     void play(bool resume, const fs::path& state = {}, bool apart = false);
     void choose(int purpose);
+    void choose_folder(int purpose);
     void handle(const SDL_Event& event);
     void draw();
     bool ready() const {
@@ -262,6 +285,7 @@ private:
                            [](const FileState& s) { return s.ok; });
     }
 
+    fs::path config_path_;
     Library library_;
     int game_ = -1;   // the one shown; -1: none chosen yet
     Config config_;   // its own
@@ -269,8 +293,10 @@ private:
     std::array<FileState, kFileCount> states_;
     std::vector<Backup> backups_;
     std::vector<State> shown_states_;  // the page's
-    std::vector<std::string> groups_;  // of the library
+    std::vector<StateGroup> groups_;
     int group_ = 0, pictured_ = 0;
+    std::string setup_note_, home_note_;
+    bool setup_bad_ = false;
     std::string save_note_, profile_note_;
     int naming_ = 0;  // what the name being typed is for
     bool save_ok_ = true;
@@ -299,18 +325,7 @@ void App::use_game(int index) {
 }
 
 void App::check_files() {
-    for (int i = 0; i < kFileCount; ++i) {
-        const std::string stamp = i == kRom ? file_stamp(choices_.paths[i]) : std::string();
-        if (i == kRom && !stamp.empty() && stamp == choices_.checked) {
-            states_[i] = {true, {}};
-            continue;
-        }
-        states_[i] = check_file(config_, static_cast<File>(i), choices_.paths[i]);
-        if (i == kRom) {
-            choices_.checked = states_[i].ok ? stamp : std::string();
-            write_choices(config_, choices_);
-        }
-    }
+    states_ = start::check_files(config_, &choices_);
     // One DS plays them all: its files need choosing once.
     for (int i = 0; i < kFileCount; ++i) {
         if (i == kRom || states_[i].ok) continue;
@@ -325,6 +340,143 @@ void App::check_files() {
             break;
         }
     }
+}
+
+// The files still needed: of every game while none is there, else of the one
+// chosen.
+void App::show_setup() {
+    view_ = View::Setup;
+    const bool first = game_ < 0;
+    Page p;
+    p.title = first ? library_.title : config_.title;
+    p.checks_title = "What is needed";
+    bool system = false;
+    for (size_t g = 0; g < library_.games.size(); ++g) {
+        if (!first && static_cast<int>(g) != game_) continue;
+        const Config& c = library_.games[g];
+        Choices choices = read_choices(c);
+        const auto states = start::check_files(c, &choices);
+        const auto add = [&](File file, const std::string& label, const std::string& what) {
+            const fs::path& path = choices.paths[file];
+            p.checks.push_back({label, states[file].ok ? to_utf8(path.filename())
+                                       : path.empty()  ? what : states[file].note,
+                                states[file].ok});
+        };
+        const std::string region = game_region(c);
+        add(kRom, c.title, "Your copy of the game" + (region.empty() ? "" : ", the " + region + " version"));
+        if (first && g + 1 < library_.games.size()) continue;
+        add(kBios9, "ARM9 BIOS", "From your Nintendo DS, 4 KB");
+        add(kBios7, "ARM7 BIOS", "From your Nintendo DS, 16 KB");
+        add(kFirmware, "Firmware", "From your Nintendo DS, 256 KB");
+        system = states[kBios9].ok && states[kBios7].ok && states[kFirmware].ok;
+    }
+    if (!setup_note_.empty()) {
+        p.text = setup_note_;
+        p.text_tone = setup_bad_ ? Item::Bad : Item::Good;
+    } else {
+        p.text = system ? "Only the game itself is missing."
+                 : first && library_.games.size() > 1
+                     ? "Welcome. To play, this needs one of the games and three files from a "
+                       "Nintendo DS, all your own copies."
+                     : "To play, this needs the game and three files from a Nintendo DS, all your "
+                       "own copies.";
+    }
+    p.items.push_back({kFind, "Choose a folder", "It is searched for the files, whatever their names",
+                       Item::Plain, true});
+    if (!first) {
+        p.items.push_back({kFiles, "Choose them one by one", "", Item::Plain, true});
+        if (library_.games.size() > 1)
+            p.items.push_back({kGames, "Change game", "", Item::Plain, true});
+    }
+    p.items.push_back({kQuit, "Quit", "", Item::Plain, true});
+    p.note = "You can also drop the files, or the folder they are in, on this window. They are "
+             "only read, and stay where they are.";
+    menu_.set_page(std::move(p));
+}
+
+// The first page: the game played last, the choice of one, or what is missing.
+void App::show_start() {
+    std::vector<int> complete;
+    for (size_t i = 0; i < library_.games.size(); ++i) {
+        use_game(static_cast<int>(i));
+        if (ready()) complete.push_back(static_cast<int>(i));
+    }
+    game_ = -1;
+    if (const int last = last_game(library_); last >= 0) {
+        use_game(last);
+        return ready() ? show_home() : show_setup();
+    }
+    if (complete.empty()) return show_setup();
+    if (complete.size() > 1) return show_games();
+    use_game(complete[0]);
+    show_home();
+}
+
+void App::find(const fs::path& folder) {
+    const Found found = find_files(library_, folder);
+    const int before = game_;
+    setup_bad_ = !found.files;
+    setup_note_ = !found.files ? (found.note.empty() ? "None of the files still missing is in there."
+                                                     : found.note)
+                  : std::to_string(found.files) + (found.files == 1 ? " file" : " files") +
+                        " found. " + (found.note.empty() ? "Look for the rest in another folder." : found.note);
+    if (before >= 0) {
+        use_game(before);
+        if (ready()) home_note_ = "All the files are in place.";
+        ready() ? show_home() : show_setup();
+    } else {
+        show_start();
+    }
+    setup_note_.clear();
+}
+
+void App::move(const fs::path& folder) {
+    Page p;
+    p.title = "Saves and settings";
+    p.text = "Copying...";
+    menu_.set_page(std::move(p));
+    draw();
+    std::string error;
+    bool had_files = false;
+    if (!move_data(library_, folder, &had_files, &error))
+        return show_message("Not moved", error + ".", true, View::Files);
+    const int game = game_;
+    if (!open_library()) {
+        quit_ = true;
+        return;
+    }
+    use_game(game);
+    show_message("Saves and settings",
+                 had_files ? "That folder already has saves and settings, which are used from now "
+                             "on. Those in use until now stay where they were."
+                           : "They were copied to " + short_path(library_.data) + " and are used from "
+                             "there now. The old ones are still where they were, in case of need.",
+                 false, View::Files);
+}
+
+// The config and the players' files, each folder ours alone.
+bool App::open_library() {
+    locks_.clear();
+    std::string error;
+    if (!read_library(config_path_, &library_, &error)) {
+        message_box("Not started", error);
+        return false;
+    }
+    for (const Config& c : library_.games) {
+        locks_.push_back(std::make_unique<Lock>());
+        if (locks_.back()->take(c.data / "start.lock")) continue;
+        message_box(c.title.c_str(), c.title + " is already running.");
+        return false;
+    }
+    // Where the files usually are, before asking.
+    for (const Config& c : library_.games) {
+        Choices choices = read_choices(c);
+        const auto states = start::check_files(c, &choices);
+        if (std::all_of(states.begin(), states.end(), [](const FileState& s) { return s.ok; }))
+            continue;
+        for (const fs::path& folder : c.look_in) find_files(library_, folder);
+    }
+    return true;
 }
 
 void App::show_games() {
@@ -362,33 +514,44 @@ void App::show_home(bool keep) {
 
     Page p;
     p.title = config_.title;
-    const bool ok = ready();
-    if (!ok) {
-        p.text = "Some game files are missing or not right.";
-        p.text_tone = Item::Bad;
+    if (!home_note_.empty()) {
+        p.text = home_note_;
+        p.text_tone = Item::Good;
+        home_note_.clear();
     }
+    const bool saved = has_save(config_);
     if (!when.empty())
         p.items.push_back({kContinue, "Continue", (title.empty() ? "" : title + "  \xC2\xB7  ") + when,
-                           Item::Plain, ok});
-    const size_t states = list_states(config_).size();
-    if (states || !list_library(config_).empty())
-        p.items.push_back({kStates, "Savestates",
-                           states ? std::to_string(states) + " in total"
-                                  : "Start from one of them",
-                           Item::Plain, ok});
-    p.items.push_back({kPlay, "Play from the title", "Then CONTINUE loads the game's own save",
-                       Item::Plain, ok});
-    p.items.push_back({kProfiles, "Profile", profile_name(config_, config_.profile), Item::Plain,
-                       true});
-    p.items.push_back({kSave, "Save file", "Import, back up or restore", Item::Plain, true});
-    p.items.push_back({kFiles, "Game files", ok ? "All in place" : "Needs your attention",
-                       ok ? Item::Good : Item::Bad, true});
+                           Item::Plain, true});
+    size_t states = 0;
+    for (const StateGroup& g : group_states(config_)) states += g.states.size();
+    const Item title_screen{kPlay, "Play from the title",
+                            saved ? "Then CONTINUE loads the game's own save" : "", Item::Plain, true};
+    if (when.empty())
+        p.items.push_back(saved ? title_screen
+                                : Item{kPlay, "Play", "From the beginning", Item::Plain, true});
+    if (states)
+        p.items.push_back({kStates, "Savestates", std::to_string(states) + " in total",
+                           Item::Plain, true});
+    if (!when.empty()) p.items.push_back(title_screen);
+    // What is for later waits until there is something to look after.
+    const size_t profiles = list_profiles(config_).size();
+    if (profiles > 1 || saved || !when.empty())
+        p.items.push_back({kProfiles, "Profile", profile_name(config_, config_.profile),
+                           Item::Plain, true});
+    if (saved || !list_backups(config_).empty())
+        p.items.push_back({kSave, "Save file", "Import, back up or restore", Item::Plain, true});
+    else
+        p.items.push_back({kImport, "Import a save", "From a flash card or an emulator, if you have one",
+                           Item::Plain, true});
 #if defined(NDS_RA_CLIENT_NAME)
     p.items.push_back({kRetro, "RetroAchievements",
                        ra_read_account(to_utf8(retro_file()), &retro_account_)
                            ? "Logged in as " + retro_account_.user : "Not logged in",
                        Item::Plain, true});
 #endif
+    p.items.push_back({kFiles, "Files and folders", "The game, the BIOS and where saves are kept",
+                       Item::Plain, true});
     if (library_.games.size() > 1) {
         std::string others;
         for (const Config& c : library_.games)
@@ -402,53 +565,45 @@ void App::show_home(bool keep) {
 
 void App::add_states(Page* page) {
     pictured_ = 0;
+    const std::string dot = "  \xC2\xB7  ";
     for (size_t i = 0; i < shown_states_.size(); ++i) {
         const State& s = shown_states_[i];
-        const bool library = view_ == View::Group;
-        std::string label = s.title.empty() ? s.name : s.title;
         // Its group is the page's title.
-        if (const size_t at = label.find("\xC2\xB7"); library && at != std::string::npos)
-            label = label.substr(label.find_first_not_of(' ', at + 2));
-        page->items.push_back({kState + static_cast<int>(i), label,
-                               library ? s.name : (s.title.empty() ? "" : s.name + "  \xC2\xB7  ") + s.when, Item::Plain,
-                               true});
+        std::string label = s.title;
+        const size_t at = label.find("\xC2\xB7");
+        label = at == std::string::npos ? std::string()
+                                        : label.substr(std::min(label.size(), label.find_first_not_of(' ', at + 2)));
+        std::string detail = label.empty() ? std::string() : s.name;
+        if (label.empty()) label = s.name;
+        if (!s.when.empty() && !(s.apart && s.file.parent_path() == config_.library))
+            detail += (detail.empty() ? "" : dot) + s.when;
+        if (s.apart) detail += (detail.empty() ? "" : dot) + config_.library_mark;
+        page->items.push_back({kState + static_cast<int>(i), label, detail, Item::Plain, true});
     }
 }
 
 void App::show_states() {
+    groups_ = group_states(config_);
+    if (groups_.size() == 1) return show_group(0);
     view_ = View::States;
-    shown_states_ = list_states(config_);
     Page p;
     p.title = "Savestates";
     if (list_profiles(config_).size() > 1)
         p.title += " of " + profile_name(config_, config_.profile);
-    p.text = shown_states_.empty() ? "None yet: in the game, Shift and F1 to F12 keep one each."
-                                   : "Start from one of them.";
-    p.gallery = !shown_states_.empty();
-    add_states(&p);
-    if (const size_t n = list_library(config_).size())
-        p.items.push_back({kLibrary, "More savestates", std::to_string(n) + " to look around in",
+    p.text = groups_.empty() ? "None yet: in the game, Shift and F1 to F12 keep one each."
+                             : "Where do you want to start?";
+    // The quick way back in, whatever chapter it is in.
+    if (const Place last = last_place(config_); !last.when.empty())
+        p.items.push_back({kContinue, "Latest autosave",
+                           (last.title.empty() ? "" : last.title + "  \xC2\xB7  ") + last.when,
                            Item::Plain, true});
-    p.items.push_back({kHome, "Done", "", Item::Plain, true});
-    menu_.set_page(std::move(p));
-}
-
-void App::show_library() {
-    view_ = View::Library;
-    menu_.set_picture({}, 0, 0, {});
-    std::map<std::string, int> count;
-    for (const State& s : list_library(config_)) ++count[state_group(s)];
-    groups_.clear();
-    Page p;
-    p.title = "More savestates";
-    p.text = config_.library_text;
-    for (const auto& [name, n] : count)
-        if (!name.empty()) groups_.push_back(name);
-    if (count.count("")) groups_.push_back("");
-    for (size_t i = 0; i < groups_.size(); ++i)
-        p.items.push_back({kGroup + static_cast<int>(i), groups_[i].empty() ? "Others" : groups_[i],
-                           std::to_string(count[groups_[i]]) +
-                               (count[groups_[i]] == 1 ? " savestate" : " savestates"), Item::Plain, true});
+    for (size_t i = 0; i < groups_.size(); ++i) {
+        const size_t n = groups_[i].states.size();
+        if (static_cast<int>(i) == group_) p.selected = static_cast<int>(p.items.size());
+        p.items.push_back({kGroup + static_cast<int>(i), groups_[i].name.empty() ? "Others" : groups_[i].name,
+                           std::to_string(n) + (n == 1 ? " savestate" : " savestates"), Item::Plain,
+                           true});
+    }
     p.items.push_back({kHome, "Done", "", Item::Plain, true});
     menu_.set_page(std::move(p));
 }
@@ -456,13 +611,13 @@ void App::show_library() {
 void App::show_group(int index) {
     view_ = View::Group;
     group_ = index;
-    const std::string group = groups_[static_cast<size_t>(index)];
-    shown_states_.clear();
-    for (State& s : list_library(config_))
-        if (state_group(s) == group) shown_states_.push_back(std::move(s));
+    const StateGroup& group = groups_[static_cast<size_t>(index)];
+    shown_states_ = group.states;
     Page p;
-    p.title = group.empty() ? "Others" : group;
-    p.gallery = !shown_states_.empty();
+    p.title = !group.name.empty() ? group.name : groups_.size() == 1 ? "Savestates" : "Others";
+    if (std::any_of(shown_states_.begin(), shown_states_.end(), [](const State& s) { return s.apart; }))
+        p.text = config_.library_text;
+    p.gallery = true;
     add_states(&p);
     p.items.push_back({kHome, "Done", "", Item::Plain, true});
     menu_.set_page(std::move(p));
@@ -470,7 +625,7 @@ void App::show_group(int index) {
 
 // The selected state's, beside the list.
 void App::show_state_picture() {
-    if (view_ != View::States && view_ != View::Group) return;
+    if (view_ != View::Group) return;
     const int id = menu_.selected(), i = id - kState;
     if (id == pictured_ || i < 0 || i >= static_cast<int>(shown_states_.size())) return;
     pictured_ = id;
@@ -483,14 +638,16 @@ void App::show_state_picture() {
 void App::show_files(bool keep) {
     view_ = View::Files;
     Page p;
-    p.title = "Game files";
-    p.text = "Choose each file, or drop them (or the folder they are in) on this window.";
+    p.title = "Files and folders";
+    p.text = "Choose a file, or drop it on this window.";
     for (int i = 0; i < kFileCount; ++i) {
         const FileState& s = states_[i];
         p.items.push_back({kChoose + i, file_label(static_cast<File>(i)),
                            s.ok ? "OK  \xC2\xB7  " + to_utf8(choices_.paths[i].filename()) : s.note,
-                           s.ok ? Item::Good : Item::Bad, true});
+                           s.ok                          ? Item::Good
+                           : choices_.paths[i].empty() ? Item::Plain : Item::Bad, true});
     }
+    p.items.push_back({kMove, "Saves and settings", "Kept in " + short_path(library_.data), Item::Plain, true});
     p.items.push_back({kHome, "Done", "", Item::Plain, true});
     p.note = "The BIOS and firmware files are dumped from your own Nintendo DS. They are "
              "only read, and stay where they are.";
@@ -692,14 +849,17 @@ void App::go_back() {
     if (view_ == View::RetroUser || view_ == View::RetroPassword || view_ == View::RetroWait)
         return show_retro();
 #endif
-    if (view_ == View::Home || (view_ == View::Games && game_ < 0)) quit_ = true;
+    if (view_ == View::Home || view_ == View::Setup || (view_ == View::Games && game_ < 0)) quit_ = true;
     else if (view_ == View::Message && message_back_ == View::Files) show_files();
     else if (view_ == View::Message && message_back_ == View::Save) show_save();
     else if (view_ == View::Name || view_ == View::Delete) show_profiles();
-    else if (view_ == View::Library) show_states();
-    else if (view_ == View::Group) show_library();
-    else if (view_ == View::Message && message_back_ == View::States) show_states();
-    else show_home();
+    else if (view_ == View::Group && groups_.size() > 1) {
+        group_ = std::max(group_, 0);
+        show_home();  // its picture
+        show_states();
+    } else {
+        ready() ? show_home() : show_setup();
+    }
 }
 
 // The callback may come on another thread: the choice travels as an event.
@@ -741,6 +901,12 @@ void App::choose(int purpose) {
                            false);
 }
 
+void App::choose_folder(int purpose) {
+    const std::string from = purpose == kMove ? to_utf8(library_.data) : std::string();
+    SDL_ShowOpenFolderDialog(picked, new Picked{picked_event_, purpose}, window_,
+                             from.empty() ? nullptr : from.c_str(), false);
+}
+
 // A wrong file does not replace a right one.
 bool App::take_file(File file, const fs::path& path) {
     const FileState s = check_file(config_, file, path);
@@ -771,13 +937,11 @@ void App::take_paths(const std::vector<std::string>& paths) {
     for (const std::string& s : paths) {
         const fs::path p = from_utf8(s);
         std::error_code ec;
-        if (!fs::is_directory(p, ec)) {
-            files.push_back(p);
-            continue;
-        }
-        for (fs::directory_iterator it(p, ec), end; !ec && it != end; it.increment(ec))
-            if (identify_file(it->path()) != kFileCount) files.push_back(it->path());
+        if (fs::is_directory(p, ec)) return find(p);
+        files.push_back(p);
     }
+    const bool first = game_ < 0;
+    if (first) use_game(0);
     int found = 0, own_game = 0, other_game = -1;
     std::string wrong;
     for (const fs::path& f : files) {
@@ -786,6 +950,10 @@ void App::take_paths(const std::vector<std::string>& paths) {
                        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
         if (ext == ".sav" || ext == ".dsv") {
             if (files.size() > 1) continue;
+            if (first) {
+                game_ = -1;
+                return show_message("Not yet", "Choose the game's own files first.", false, View::Home);
+            }
             const SaveResult r = import_save(config_, f);
             save_note_ = r.message;
             save_ok_ = r.ok;
@@ -806,9 +974,13 @@ void App::take_paths(const std::vector<std::string>& paths) {
             wrong = to_utf8(f.filename()) + ": " + s.note + ".";
         }
     }
-    if (found == 0 && wrong.empty()) wrong = "None of the files the game needs is in there.";
-    if (found == 0) return show_message("Not that one", wrong, true, View::Files);
+    if (found == 0) {
+        if (first) game_ = -1;
+        return show_message("Not that one", wrong, true, ready() ? View::Files : View::Home);
+    }
+    if (first) return show_start();
     if (other_game >= 0 && !own_game) use_game(other_game);
+    if (view_ == View::Setup) return ready() ? show_home() : show_setup();
     show_files();
 }
 
@@ -817,12 +989,14 @@ void App::act(int action) {
     if (action >= kGroup) return show_group(action - kGroup);
     if (action >= kState)
         return play(true, shown_states_[static_cast<size_t>(action - kState)].file,
-                    view_ == View::Group);
-    if (action == kStates) return show_states();
-    if (action == kLibrary) return show_library();
+                    shown_states_[static_cast<size_t>(action - kState)].apart);
+    if (action == kStates) {
+        group_ = -1;
+        return show_states();
+    }
     if (action >= kGame) {
         use_game(action - kGame);
-        return ready() ? show_home() : show_files();
+        return ready() ? show_home() : show_setup();
     }
     if (action >= kProfile) {
         use_profile(action - kProfile);
@@ -843,6 +1017,7 @@ void App::act(int action) {
     case kContinue: return play(true);
     case kPlay: return play(false);
     case kFiles: return show_files();
+    case kFind: case kMove: return choose_folder(action);
     case kSave: return show_save();
     case kProfiles: return show_profiles();
     case kGames: return show_games();
@@ -881,7 +1056,7 @@ void App::act(int action) {
 
 void App::play(bool resume, const fs::path& state, bool apart) {
     check_files();
-    if (!ready()) return show_files();
+    if (!ready()) return show_setup();
     std::error_code ec;
     if (!fs::exists(config_.runner, ec))
         return show_message("The game is not built",
@@ -935,7 +1110,11 @@ void App::handle(const SDL_Event& e) {
         char* file = static_cast<char*>(e.user.data1);
         const fs::path path = from_utf8(file);
         SDL_free(file);
-        if (e.user.code == kImport) {
+        if (e.user.code == kFind) {
+            find(path);
+        } else if (e.user.code == kMove) {
+            move(path);
+        } else if (e.user.code == kImport) {
             const SaveResult r = import_save(config_, path);
             save_note_ = r.message;
             save_ok_ = r.ok;
@@ -1069,17 +1248,8 @@ void App::draw() {
 }
 
 int App::run(const fs::path& config_path) {
-    std::string error;
-    if (!read_library(config_path, &library_, &error)) {
-        message_box("Not started", error);
-        return 1;
-    }
-    for (const Config& c : library_.games) {
-        locks_.push_back(std::make_unique<Lock>());
-        if (locks_.back()->take(c.data / "start.lock")) continue;
-        message_box(c.title.c_str(), c.title + " is already running.");
-        return 0;
-    }
+    config_path_ = config_path;
+    if (!open_library()) return 1;
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         message_box("Not started", SDL_GetError());
         return 1;
@@ -1101,13 +1271,7 @@ int App::run(const fs::path& config_path) {
         return 1;
     }
     SDL_SetWindowMinimumSize(window_, 640, 420);
-    if (const int last = last_game(library_); last >= 0) {
-        use_game(last);
-        show_home();
-        if (!ready()) show_files();
-    } else {
-        show_games();
-    }
+    show_start();
     bool redraw = true;
     while (!quit_) {
         SDL_Event e;

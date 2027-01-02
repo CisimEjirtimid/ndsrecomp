@@ -10,9 +10,9 @@ its config. SDL3 builds only.
 - **Continue** starts from the last autosave, made while playing and when the
   game is closed;
   **Start from the title** boots normally.
-- **Savestates**: every state kept, each with its picture, place and time, to
-  start from. The autosave is kept as "Before loading" first. Page Up and
-  Down (a pad's shoulder buttons) go through a long list.
+- **Savestates**: every state kept, by chapter, each with its picture, place
+  and time, to start from. The autosave is kept as "Before loading" first. Page
+  Up and Down (a pad's shoulder buttons) go through a long list.
 - **Save file**: import a save from another program (raw, DeSmuME's `.dsv`,
   or padded to a larger flash card size), copy the one in use, or bring back
   a backup. The save is copied to `<data>/backups/` before every start and
@@ -24,9 +24,17 @@ its config. SDL3 builds only.
   `<data>/profiles/deleted/`. The files there were before are the first
   profile's and stay where they are; the others are in
   `<data>/profiles/<number>/`, each with its name in `name.txt`.
-- **Game files**: the game, both BIOS dumps and the firmware, each with what
-  is wrong with it. Choose one, or drop files anywhere on the window: which
-  file it is follows from its contents.
+- **Files and folders**: the game, both BIOS dumps and the firmware, each with
+  what is wrong with it. Choose one, or drop files anywhere on the window:
+  which file it is follows from its contents. "Saves and settings" keeps all
+  the player's files in another folder: they are copied there, the old ones
+  stay; a folder that has some already is used as it is. `moved-to.txt` in the
+  first folder says where they are; when that folder is gone the window says so
+  rather than start with nothing.
+- The first time, and until the files are there, only what is missing is
+  shown, with **Choose a folder**: it and the folders in it (four deep) are
+  searched for all the games' files. What there is nothing to do with yet
+  (Continue, Savestates, Profile, Save file) is left out.
 - **RetroAchievements**, in a build with a name for them: log in to earn the
   site's achievements (`retro_achievements.md`).
 - When the game stops with an error, the window comes back with the reason
@@ -57,7 +65,7 @@ data = "data"       # the save, its backups, start.txt
 states = "states"   # savestates, inside data
 work = "logs"       # the runner's working directory and a log per session
 make_dirs = []      # folders to create before starting
-path = []           # folders added to PATH (runtime DLLs)
+path = []           # folders added to PATH (a MinGW build has its DLLs beside it)
 
 [save]
 name = "game.sav"
@@ -69,10 +77,12 @@ text = ""           # what the profiles page says is each one's own
 
 [library]           # savestates from elsewhere, e.g. of a test run
 folder = ""         # .nss or .state files; nothing there: not offered
-text = ""           # over the list
+text = ""           # over a list with some of them
+mark = "played apart"  # said of each
 env = {}            # as an option's, for a game started from one of them
 
-[defaults]          # where the files are until the player chooses
+[defaults]          # where the files are until the player chooses, if they are
+folders = []        # or folders to search for them
 game = ""
 bios9 = ""
 bios7 = ""
@@ -84,9 +94,15 @@ args = ["--texture-pack", "{path}"]
 env = { NAME = "{path}" }
 ```
 
-The library's states are sorted by the title plugin's words for them, up to a
-` · `. A game started from one is played apart: its `{profile}` is
-`<data>/library/`, with a copy of the save, and RetroAchievements are off.
+A state's words (the title plugin's) up to a ` · ` are the chapter it is listed
+under. A game started from one of the library's is played apart: its
+`{profile}` is `<data>/library/`, with a copy of the save, and
+RetroAchievements are off. What is kept while playing so is listed with the
+library's, marked as they are.
+
+A file `start.local.toml` beside `start.toml` is read over it: its values
+replace the config's, its `[[option]]`s come after them. What only one PC has
+(a data folder elsewhere, a library) goes there, and is best ignored by git.
 
 `args`, `env` and `if_exists` also take `{root}` (the config's folder),
 `{data}`, `{profile}` (the folder of the profile in use) and `{time}`

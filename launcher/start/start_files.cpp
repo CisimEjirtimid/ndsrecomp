@@ -8,6 +8,7 @@
 #include <ctime>
 #include <fstream>
 #include <iterator>
+#include <tuple>
 
 #include "sha1.h"
 #include "toml.hpp"
@@ -16,6 +17,7 @@ namespace start {
 namespace {
 
 constexpr size_t kBackupsKept = 30;
+constexpr char kChapterStart[] = "Start of the chapter";
 
 std::vector<uint8_t> read_all(const fs::path& path, size_t limit = SIZE_MAX) {
     std::ifstream f(path, std::ios::binary);
@@ -142,6 +144,40 @@ bool parse(const fs::path& file, toml::table* out, std::string* error) {
     return true;
 }
 
+void merge(toml::table* into, const toml::table& from) {
+    for (const auto& [key, value] : from) {
+        toml::node* old = into->get(key);
+        if (old && old->is_table() && value.is_table())
+            merge(old->as_table(), *value.as_table());
+        else if (old && key == "option" && old->is_array() && value.is_array())
+            for (const auto& o : *value.as_array()) old->as_array()->push_back(o);
+        else
+            into->insert_or_assign(key, value);
+    }
+}
+
+// The config, and over it what this PC has differently.
+bool parse_with_local(const fs::path& file, toml::table* out, std::string* error) {
+    if (!parse(file, out, error)) return false;
+    fs::path local = file;
+    local.replace_extension(".local.toml");
+    std::error_code ec;
+    if (!fs::exists(local, ec)) return true;
+    toml::table own;
+    if (!parse(local, &own, error)) return false;
+    merge(out, own);
+    return true;
+}
+
+constexpr char kMovedTo[] = "moved-to.txt";
+
+// `path` where `to` is now what `from` was; itself when it is not in there.
+fs::path rebased(const fs::path& path, const fs::path& from, const fs::path& to) {
+    const fs::path in = path.lexically_relative(from);
+    if (in.empty() || *in.begin() == "..") return path;
+    return in == "." ? to : to / in;
+}
+
 fs::path folder_of(const fs::path& file) {
     std::error_code ec;
     return fs::absolute(file, ec).parent_path().lexically_normal();
@@ -161,7 +197,7 @@ fs::path from_utf8(const std::string& text) {
 bool read_config(const fs::path& file, Config* out, std::string* error) {
     *out = Config{};
     toml::table t;
-    if (!parse(file, &t, error)) return false;
+    if (!parse_with_local(file, &t, error)) return false;
     Config& c = *out;
     c.root = folder_of(file);
     auto text = [](const toml::node_view<toml::node>& n, const char* otherwise = "") {
@@ -190,6 +226,7 @@ bool read_config(const fs::path& file, Config* out, std::string* error) {
     c.profiles_text = text(t["profiles"]["text"]);
     c.library = resolve(c.root, text(t["library"]["folder"]));
     c.library_text = text(t["library"]["text"]);
+    c.library_mark = text(t["library"]["mark"], "played apart");
     if (const toml::table* env = t["library"]["env"].as_table())
         for (const auto& [k, v] : *env)
             if (auto s = v.value<std::string>())
@@ -197,6 +234,8 @@ bool read_config(const fs::path& file, Config* out, std::string* error) {
     const char* keys[kFileCount] = {"game", "bios9", "bios7", "firmware"};
     for (int i = 0; i < kFileCount; ++i)
         c.defaults[i] = resolve(c.root, text(t["defaults"][keys[i]]));
+    for (const std::string& s : list(t["defaults"]["folders"]))
+        c.look_in.push_back(resolve(c.root, s));
     if (const toml::array* options = t["option"].as_array())
         for (const auto& node : *options) {
             const toml::table* o = node.as_table();
@@ -219,10 +258,11 @@ bool read_config(const fs::path& file, Config* out, std::string* error) {
     return true;
 }
 
-bool read_library(const fs::path& file, Library* out, std::string* error) {
+namespace {
+bool read_games(const fs::path& file, Library* out, std::string* error) {
     *out = Library{};
     toml::table t;
-    if (!parse(file, &t, error)) return false;
+    if (!parse_with_local(file, &t, error)) return false;
     const toml::array* games = t["games"].as_array();
     if (!games) {
         Config c;
@@ -252,6 +292,85 @@ bool read_library(const fs::path& file, Library* out, std::string* error) {
     if (out->games.empty()) *error = to_utf8(file.filename()) + ": no games";
     return !out->games.empty();
 }
+}  // namespace
+
+bool read_library(const fs::path& file, Library* out, std::string* error) {
+    if (!read_games(file, out, error)) return false;
+    out->home = out->data;
+    std::ifstream f(out->home / kMovedTo, std::ios::binary);
+    std::string line;
+    if (!std::getline(f, line)) return true;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const fs::path to = from_utf8(line);
+    std::error_code ec;
+    // Not a new, empty one in its place: that would look like a lost save.
+    if (!fs::is_directory(to, ec)) {
+        *error = "The folder with your saves and settings is not there:\n" + line +
+                 "\n\nConnect its drive or put it back. To start with an empty one, delete\n" +
+                 to_utf8(out->home / kMovedTo);
+        return false;
+    }
+    for (Config& c : out->games) c.data = rebased(c.data, out->home, to);
+    out->data = to;
+    return true;
+}
+
+bool move_data(const Library& library, const fs::path& folder, bool* had_files,
+               std::string* error) {
+    std::error_code ec;
+    const fs::path from = fs::weakly_canonical(library.data, ec);
+    const fs::path to = fs::weakly_canonical(folder, ec);
+    const auto within = [](const fs::path& path, const fs::path& in) {
+        const fs::path r = path.lexically_relative(in);
+        return !r.empty() && *r.begin() != "..";
+    };
+    *had_files = false;
+    if (to == from) return true;
+    if (within(to, from) || within(from, to)) {
+        *error = "Choose a folder that is not inside the present one, nor around it";
+        return false;
+    }
+    bool used = fs::exists(to / "last-game.txt", ec);
+    for (const Config& c : library.games)
+        used = used || fs::exists(rebased(c.data, library.data, to) / "start.txt", ec);
+    *had_files = used;
+    if (!used) {
+        const auto failed = [&](const fs::path& path) {
+            *error = "Could not copy " + to_utf8(path) + ". The files stay where they were";
+            return false;
+        };
+        fs::create_directories(to, ec);
+        fs::recursive_directory_iterator it(from, ec), end;
+        if (ec && fs::exists(from)) return failed(from);
+        for (; it != end; it.increment(ec)) {
+            if (ec) return failed(from);
+            const fs::path& p = it->path();
+            const fs::path target = to / p.lexically_relative(from);
+            if (it->is_directory(ec)) {
+                fs::create_directories(target, ec);
+                if (ec) return failed(p);
+                continue;
+            }
+            const std::string name = to_utf8(p.filename());
+            // The games stay where the player has them.
+            if (name == "start.lock" || name == kMovedTo || identify_file(p) == kRom) continue;
+            if (fs::exists(target, ec)) return failed(p);  // another's file
+            if (!fs::copy_file(p, target, ec) || ec) return failed(p);
+            const auto time = fs::last_write_time(p, ec);
+            if (!ec) fs::last_write_time(target, time, ec);
+            ec.clear();
+        }
+    }
+    if (to == fs::weakly_canonical(library.home, ec)) {
+        fs::remove(library.home / kMovedTo, ec);
+        if (!ec) return true;
+    } else {
+        const std::string line = to_utf8(to) + "\n";
+        if (write_all(library.home / kMovedTo, line.data(), line.size())) return true;
+    }
+    *error = "Could not write in " + to_utf8(library.home);
+    return false;
+}
 
 int last_game(const Library& library) {
     if (library.games.size() == 1) return 0;
@@ -277,6 +396,10 @@ const char* file_label(File file) {
     case kFirmware: return "Firmware";
     default: return "";
     }
+}
+
+std::string game_region(const Config& config) {
+    return config.game_code.size() == 4 ? region_name(config.game_code[3]) : std::string();
 }
 
 FileState check_file(const Config& config, File file, const fs::path& path) {
@@ -340,7 +463,9 @@ std::string file_stamp(const fs::path& path) {
 
 Choices read_choices(const Config& config) {
     Choices c;
-    for (int i = 0; i < kFileCount; ++i) c.paths[i] = config.defaults[i];
+    std::error_code ec;
+    for (int i = 0; i < kFileCount; ++i)
+        if (fs::is_regular_file(config.defaults[i], ec)) c.paths[i] = config.defaults[i];
     std::ifstream f(config.data / "start.txt", std::ios::binary);
     const char* keys[kFileCount] = {"game=", "bios9=", "bios7=", "firmware="};
     std::string line;
@@ -352,19 +477,90 @@ Choices read_choices(const Config& config) {
         if (line.rfind("checked=", 0) == 0) c.checked = line.substr(8);
         if (line.rfind("profile=", 0) == 0) c.profile = std::atoi(line.c_str() + 8);
     }
-    std::error_code ec;
     if (c.profile < 1 || !fs::is_directory(config.profile_dir(c.profile), ec)) c.profile = 1;
     return c;
 }
 
 bool write_choices(const Config& config, const Choices& choices) {
-    const std::string text = "game=" + to_utf8(choices.paths[kRom]) +
-                             "\nbios9=" + to_utf8(choices.paths[kBios9]) +
-                             "\nbios7=" + to_utf8(choices.paths[kBios7]) +
-                             "\nfirmware=" + to_utf8(choices.paths[kFirmware]) +
-                             "\nchecked=" + choices.checked +
-                             "\nprofile=" + std::to_string(choices.profile) + "\n";
+    std::string text;
+    const char* keys[kFileCount] = {"game=", "bios9=", "bios7=", "firmware="};
+    for (int i = 0; i < kFileCount; ++i)
+        if (!choices.paths[i].empty()) text += keys[i] + to_utf8(choices.paths[i]) + "\n";
+    text += "checked=" + choices.checked + "\nprofile=" + std::to_string(choices.profile) + "\n";
     return write_all(config.data / "start.txt", text.data(), text.size());
+}
+
+std::array<FileState, kFileCount> check_files(const Config& config, Choices* choices) {
+    std::array<FileState, kFileCount> out;
+    for (int i = 0; i < kFileCount; ++i) {
+        const fs::path& path = choices->paths[i];
+        const std::string stamp = i == kRom ? file_stamp(path) : std::string();
+        if (i == kRom && !stamp.empty() && stamp == choices->checked) {
+            out[i] = {true, {}};
+            continue;
+        }
+        out[i] = check_file(config, static_cast<File>(i), path);
+        if (i != kRom) continue;
+        const std::string checked = out[i].ok ? stamp : std::string();
+        if (checked == choices->checked) continue;
+        choices->checked = checked;
+        write_choices(config, *choices);
+    }
+    return out;
+}
+
+Found find_files(const Library& library, const fs::path& folder) {
+    constexpr int kDeep = 4, kMost = 50000;  // a whole drive is not waited for
+    Found found;
+    const size_t games = library.games.size();
+    std::vector<Choices> choices(games);
+    std::vector<std::array<FileState, kFileCount>> states(games);
+    for (size_t g = 0; g < games; ++g) {
+        choices[g] = read_choices(library.games[g]);
+        states[g] = check_files(library.games[g], &choices[g]);
+    }
+    std::string wrong, packed;
+    std::error_code ec;
+    int seen = 0;
+    for (fs::recursive_directory_iterator
+             it(folder, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end && ++seen < kMost; it.increment(ec)) {
+        std::error_code skip;
+        if (it->is_directory(skip)) {
+            if (it.depth() + 1 >= kDeep) it.disable_recursion_pending();
+            continue;
+        }
+        const fs::path& path = it->path();
+        const std::string ext = to_utf8(path.extension());
+        if (ext == ".zip" || ext == ".7z" || ext == ".rar") packed = to_utf8(path.filename());
+        const File file = identify_file(path);
+        if (file == kFileCount) continue;
+        bool taken = false;
+        for (size_t g = 0; g < games; ++g) {
+            if (states[g][file].ok) continue;
+            const FileState s = check_file(library.games[g], file, path);
+            if (!s.ok) {
+                // Other games are no mistake; another version of this one is.
+                if (file == kRom && s.note.rfind("This is another game", 0) != 0 &&
+                    s.note.rfind("This is not", 0) != 0)
+                    wrong = to_utf8(path.filename()) + ": " + s.note + ".";
+                continue;
+            }
+            states[g][file] = s;
+            choices[g].paths[file] = path;
+            if (file == kRom) choices[g].checked = file_stamp(path);
+            write_choices(library.games[g], choices[g]);
+            taken = true;
+        }
+        found.files += taken;
+    }
+    const bool lacks_game = std::any_of(states.begin(), states.end(),
+                                        [](const auto& s) { return !s[kRom].ok; });
+    if (!lacks_game) return found;
+    found.note = wrong;
+    if (wrong.empty() && !packed.empty())
+        found.note = "A game still packed is not found: unpack it first (" + packed + ").";
+    return found;
 }
 
 std::vector<uint8_t> convert_save(const Config& config, std::vector<uint8_t> data,
@@ -401,6 +597,11 @@ std::vector<uint8_t> convert_save(const Config& config, std::vector<uint8_t> dat
         return {};
     }
     return data;
+}
+
+bool has_save(const Config& config) {
+    const std::vector<uint8_t> save = read_all(config.save_path());
+    return !save.empty() && !same_bytes(save.data(), save.size());
 }
 
 std::vector<Backup> list_backups(const Config& config) {
@@ -641,7 +842,7 @@ std::vector<State> list_states(const Config& config) {
     add("undo", "Before loading");
     add("return", "Your place before the replay");
     for (int n = 1; n <= 12; ++n) add("slot" + two(n), "Slot " + std::to_string(n));
-    for (int n = 1; n <= 32; ++n) add("chapter-" + two(n), "Start of a chapter");
+    for (int n = 1; n <= 32; ++n) add("chapter-" + two(n), kChapterStart);
     return out;
 }
 
@@ -664,6 +865,44 @@ std::string state_group(const State& state) {
     std::string s = state.title.substr(0, at);
     while (!s.empty() && s.back() == ' ') s.pop_back();
     return s;
+}
+
+std::vector<StateGroup> group_states(const Config& config) {
+    std::vector<State> all = list_states(config);
+    if (!config.library.empty()) {
+        Config apart = config;
+        apart.apart = true;
+        for (std::vector<State> more : {list_states(apart), list_library(config)})
+            for (State& s : more) {
+                s.apart = true;
+                all.push_back(std::move(s));
+            }
+    }
+    // A number in a name counts as one: 10 comes after 9.
+    const auto key = [](const std::string& name) {
+        size_t at = name.find_first_of("0123456789");
+        return at == std::string::npos
+                   ? std::tuple(name, 0L)
+                   : std::tuple(name.substr(0, at), std::strtol(name.c_str() + at, nullptr, 10));
+    };
+    std::vector<StateGroup> out;
+    for (State& s : all) {
+        const std::string name = state_group(s);
+        auto at = std::find_if(out.begin(), out.end(),
+                               [&](const StateGroup& g) { return g.name == name; });
+        if (at == out.end()) at = out.insert(at, {name, {}});
+        at->states.push_back(std::move(s));
+    }
+    std::stable_sort(out.begin(), out.end(), [&](const StateGroup& a, const StateGroup& b) {
+        if (a.name.empty() || b.name.empty()) return !a.name.empty();
+        return key(a.name) < key(b.name);
+    });
+    for (StateGroup& g : out)
+        std::stable_sort(g.states.begin(), g.states.end(), [](const State& a, const State& b) {
+            const bool sa = a.name == kChapterStart, sb = b.name == kChapterStart;
+            return sa != sb ? sa : a.apart < b.apart;
+        });
+    return out;
 }
 
 std::string now_stamp() { return format_time(std::time(nullptr), "%Y%m%d-%H%M%S"); }

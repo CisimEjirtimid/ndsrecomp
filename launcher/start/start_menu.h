@@ -24,6 +24,12 @@ struct Item {
     bool enabled = true;
 };
 
+// A line of a list beside the page: what is there already and what is not.
+struct Check {
+    std::string label, detail;
+    bool done = false;
+};
+
 struct Page {
     std::string title;
     std::string text;      // under the title, wrapped
@@ -36,6 +42,10 @@ struct Page {
     bool secret = false;   // shown as dots, any letter taken
     int limit = 32;        // letters
     std::string value;
+    int selected = 0;      // the item to begin on
+    // Beside the page, in place of the picture.
+    std::string checks_title;
+    std::vector<Check> checks;
 };
 
 enum class Input { Up, Down, PageUp, PageDown, Accept, Back };
@@ -77,6 +87,7 @@ private:
     struct Hit { int index; float x, y, w, h; };
     int hit(float x, float y) const;
     void move(int by);
+    void draw_checks(UiCanvas& c, float left, float width, int h, float u);
     std::vector<std::string> wrap(const std::string& text, float size, float width) const;
 
     std::unique_ptr<UiFont> regular_, bold_;
