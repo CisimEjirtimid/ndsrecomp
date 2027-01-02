@@ -135,7 +135,74 @@ int main(int argc, char** argv) {
     CHECK(read_choices(c).paths[kFirmware] == dir / "fw");
     CHECK(read_choices(c).checked == choices.checked);
 
+    // What is not chosen is not written, nor is a default that is not there.
+    {
+        Config bare = c;
+        bare.data = dir / "bare";
+        bare.defaults = {dir / "gone.nds"};
+        CHECK(read_choices(bare).paths[kRom].empty());
+        CHECK(write_choices(bare, read_choices(bare)));
+        const std::vector<uint8_t> text = get(bare.data / "start.txt");
+        CHECK(std::string(text.begin(), text.end()) == "checked=\nprofile=1\n");
+    }
+
+    // A PC's own settings over the config's; a folder searched for the files
+    // by their contents; the player's files moved.
+    {
+        const fs::path own = dir / "own";
+        fs::create_directories(own);
+        fs::copy_file(dir / "start.toml", own / "start.toml");
+        std::ofstream(own / "start.local.toml")
+            << "[paths]\ndata = \"home/one\"\n[library]\nmark = \"test\"\n"
+               "[[option]]\nargs = [\"--mine\"]\n";
+        std::ofstream(own / "all.toml")
+            << "games = [\"start.toml\"]\n[paths]\ndata = \"home\"\n";
+        Library l;
+        CHECK(read_library(own / "all.toml", &l, &error) && l.games.size() == 1);
+        Config& g = l.games[0];
+        CHECK(g.data == own / "home" / "one" && g.library_mark == "test" && g.save_size == 1024);
+        CHECK(g.options.size() == c.options.size() + 1 && g.options.back().args[0] == "--mine");
+        g.defaults = {};
+
+        const fs::path in = own / "downloads" / "deep";
+        fs::create_directories(in);
+        CHECK(find_files(l, own / "downloads").files == 0);
+        put(own / "downloads" / "a.zip", {1});
+        CHECK(find_files(l, own / "downloads").note.find("a.zip") != std::string::npos);
+        put(in / "other.nds", rom("OTHER", "XYZE", 0x10000));
+        put(in / "europe.nds", rom("GAME", "ABCP", 0x10000));
+        put(in / "a picture", std::vector<uint8_t>(4096, 1));
+        Found found = find_files(l, own / "downloads");
+        CHECK(found.files == 0 && found.note.find("European version") != std::string::npos);
+        put(in / "whatever.nds", good);
+        put(in / "dump", fw);
+        found = find_files(l, own / "downloads");
+        CHECK(found.files == 2 && found.note.empty());
+        Choices chosen = read_choices(g);
+        CHECK(chosen.paths[kRom] == in / "whatever.nds" && chosen.paths[kFirmware] == in / "dump");
+        CHECK(chosen.paths[kBios9].empty() && start::check_files(g, &chosen)[kRom].ok);
+        CHECK(find_files(l, own / "downloads").files == 0);  // there already
+
+        put(g.data / "a.sav", {1, 2});
+        bool had_files = true;
+        CHECK(!move_data(l, own / "home" / "in", &had_files, &error) && !error.empty());
+        CHECK(!move_data(l, own, &had_files, &error));
+        CHECK(move_data(l, own / "new", &had_files, &error) && !had_files);
+        CHECK(read_library(own / "all.toml", &l, &error) && l.data == own / "new");
+        CHECK(l.games[0].data == own / "new" / "one" && get(l.games[0].save_path()).size() == 2);
+        CHECK(read_choices(l.games[0]).paths[kRom] == in / "whatever.nds");
+        CHECK(fs::exists(own / "home" / "one" / "a.sav"));
+        put(l.games[0].save_path(), {1, 2, 3});
+        CHECK(move_data(l, own / "home", &had_files, &error) && had_files);
+        CHECK(read_library(own / "all.toml", &l, &error) && get(l.games[0].save_path()).size() == 2);
+        CHECK(move_data(l, own / "new", &had_files, &error) && had_files);
+        fs::remove_all(own / "new");
+        CHECK(!read_library(own / "all.toml", &l, &error) &&
+              error.find("is not there") != std::string::npos);
+    }
+
     // Saves.
+    CHECK(!has_save(c));
     std::vector<uint8_t> save(1024, 7);
     std::memcpy(save.data(), "SAVE", 4);
     auto converted = [&](std::vector<uint8_t> d) { return convert_save(c, std::move(d), &error); };
@@ -158,7 +225,7 @@ int main(int argc, char** argv) {
     CHECK(converted(std::vector<uint8_t>(100, 1)).empty() && converted({}).empty());
 
     put(dir / "in.sav", save);
-    CHECK(import_save(c, dir / "in.sav").ok && get(c.save_path()) == save);
+    CHECK(import_save(c, dir / "in.sav").ok && get(c.save_path()) == save && has_save(c));
     CHECK(list_backups(c).empty());
     std::vector<uint8_t> second = save;
     second[100] = 1;
@@ -206,6 +273,33 @@ int main(int argc, char** argv) {
     CHECK(std::find(from.args.begin(), from.args.end(), "--continue") == from.args.end());
     CHECK(more.save_path() == c.data / "library" / "a.sav" && from.env.back().first == "APART");
     CHECK(from.env.back().second == to_utf8(c.data / "library") + "/x");
+    // By chapter: 10 after 9, those without one last; in each the start
+    // first, and the library's last.
+    more = c;
+    more.library = dir / "runs";
+    fs::create_directories(more.library);
+    fs::create_directories(c.data / "library" / more.states_path().lexically_relative(c.data));
+    const auto keep = [](const fs::path& file, const char* title) {
+        put(file, {1});
+        std::ofstream(fs::path(file).replace_extension(".txt")) << "title=" << title << "\n";
+    };
+    keep(c.states_path() / "slot10.nss", "Part 10 \xC2\xB7 Bar");
+    keep(c.states_path() / "chapter-02.nss", "Part 9");
+    keep(more.library / "a.state", "Part 9 \xC2\xB7 Hall");
+    keep(c.data / "library" / "states" / sha1 / "slot01.nss", "Part 9 \xC2\xB7 Hall");
+    keep(c.states_path() / "slot03.nss", "Part 9 \xC2\xB7 Roof");
+    const std::vector<StateGroup> groups = group_states(more);
+    CHECK(groups.size() == 4 && groups[0].name == "One" && groups[1].name == "Part 9" &&
+          groups[2].name == "Part 10" && groups[3].name.empty());
+    if (groups.size() == 4 && groups[1].states.size() == 4) {
+        const std::vector<State>& s = groups[1].states;
+        CHECK(s[0].name == "Start of the chapter" && s[1].name == "Slot 3" && !s[1].apart);
+        CHECK(s[2].name == "Slot 1" && s[2].apart && s[3].name == "a" && s[3].apart);
+    } else {
+        CHECK(false);
+    }
+    CHECK(group_states(c).size() == 4 && group_states(c)[1].states.size() == 2);
+    fs::remove_all(c.data / "library");
     fs::remove_all(c.states_path());
 
     // Profiles: the files there were are the first one's.
@@ -283,6 +377,11 @@ int main(int argc, char** argv) {
         CHECK(menu.take_action() == 0);
         menu.input(Input::Back);
         CHECK(menu.take_action() == Menu::kBack);
+        // A page can begin further down, and have a list of its own beside it.
+        p.selected = 2;
+        p.checks = {{"here", "a.bin", true}, {"not here", "", false}};
+        menu.set_page(p);
+        CHECK(menu.selected() == 3 && menu.render(1100, 700).size() == 1100u * 700u);
         // A line to type: a suggestion is replaced, letters the font lacks
         // are left out.
         p.entry = p.replace = true;

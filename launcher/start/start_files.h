@@ -43,10 +43,12 @@ struct Config {
     std::vector<fs::path> make_dirs;
     std::vector<Option> options;
     std::array<fs::path, 4> defaults;  // where the files are, until chosen
+    std::vector<fs::path> look_in;     // or folders they may be in
     std::string profiles_text;  // what the title says about its profiles
     // A folder of more savestates to look around in (docs/start_window.md).
     fs::path library;
     std::string library_text;
+    std::string library_mark = "played apart";  // said of each of its states
     std::vector<std::pair<std::string, std::string>> library_env;
 
     // The profile in use (Choices::profile). The first one's files lie in
@@ -65,6 +67,7 @@ struct Config {
     fs::path states_path() const { return profile_dir() / from_utf8(states_dir) / sha1; }
 };
 
+// With what <name>.local.toml beside `file` says instead, if it is there.
 bool read_config(const fs::path& file, Config* out, std::string* error);
 
 // The games one window starts: one from a title's own config, or those a
@@ -73,14 +76,20 @@ struct Library {
     std::string title;
     std::vector<Config> games;
     fs::path data;  // where it notes the game played last
+    fs::path home;  // `data` as the config has it: data itself may be moved
 };
 bool read_library(const fs::path& file, Library* out, std::string* error);
 // The game played last, an index; -1: none yet.
 int last_game(const Library& library);
 void note_last_game(const Library& library, int index);
+// The player's files copied to `to`, and used there from the next
+// read_library on; one that has some already is used as it is (`had_files`).
+// What was copied stays. `error`: nothing has changed.
+bool move_data(const Library& library, const fs::path& to, bool* had_files, std::string* error);
 
 enum File { kRom, kBios9, kBios7, kFirmware, kFileCount };
 const char* file_label(File file);
+std::string game_region(const Config& config);  // "American"; empty: unknown
 
 struct FileState {
     bool ok = false;
@@ -90,7 +99,7 @@ FileState check_file(const Config& config, File file, const fs::path& path);
 // Which of the files `path` is (right or not, by its size); kFileCount: none.
 File identify_file(const fs::path& path);
 
-// The player's choices, kept in <data>/start.txt.
+// The player's choices, kept in <data>/start.txt. Empty: not chosen yet.
 struct Choices {
     std::array<fs::path, kFileCount> paths;
     // The game's size and time when its checksum was last right: hashing
@@ -101,6 +110,16 @@ struct Choices {
 Choices read_choices(const Config& config);
 bool write_choices(const Config& config, const Choices& choices);
 std::string file_stamp(const fs::path& path);
+// Each of the game's files as chosen; notes the game's as checked.
+std::array<FileState, kFileCount> check_files(const Config& config, Choices* choices);
+
+// Looks through a folder, and those in it, for the files the games still
+// lack, by their contents, and chooses them.
+struct Found {
+    int files = 0;
+    std::string note;  // why one that looks right is not; or what may hide it
+};
+Found find_files(const Library& library, const fs::path& folder);
 
 struct SaveResult {
     bool ok = false;
@@ -118,6 +137,8 @@ struct Backup {
     fs::path path;
     std::string when;
 };
+// Whether the profile in use has a save with something in it.
+bool has_save(const Config& config);
 std::vector<Backup> list_backups(const Config& config);  // newest first
 
 // Profiles: playthroughs side by side, each with its own save, backups,
@@ -153,6 +174,7 @@ struct State {
     std::string title;       // the title plugin's words; may be empty
     std::string name;        // "Slot 3"; in the library the file's
     std::string when;
+    bool apart = false;      // from `library`, or kept while playing one of it
 };
 // Those of the profile in use, in the order of the game's own menu.
 std::vector<State> list_states(const Config& config);
@@ -160,6 +182,13 @@ std::vector<State> list_states(const Config& config);
 // under ("Chapter 3" of "Chapter 3 \u00b7 Lobby"; empty: none).
 std::vector<State> list_library(const Config& config);
 std::string state_group(const State& state);
+// All of them by that part, in the order of its numbers, those without one
+// last. In each the start of the chapter first, then the player's.
+struct StateGroup {
+    std::string name;
+    std::vector<State> states;
+};
+std::vector<StateGroup> group_states(const Config& config);
 std::string now_stamp();  // 20261225-182200
 
 struct Launch {

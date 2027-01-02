@@ -28,7 +28,10 @@ bool Menu::init(const std::string& font, const std::string& bold_font) {
 void Menu::set_page(Page page, bool keep) {
     page_ = std::move(page);
     dirty_ = true;
-    if (!keep) selected_ = scroll_ = 0;
+    if (!keep) {
+        selected_ = page_.selected;
+        scroll_ = std::max(0, selected_ - 2);
+    }
     selected_ = std::clamp(selected_, 0, std::max(0, static_cast<int>(page_.items.size()) - 1));
     if (!page_.items.empty() && !page_.items[selected_].enabled) move(1);
 }
@@ -161,6 +164,36 @@ std::vector<std::string> Menu::wrap(const std::string& text, float size, float w
     return lines;
 }
 
+void Menu::draw_checks(UiCanvas& c, float left, float width, int h, float u) {
+    const float x = left + 48 * u, room = width - 96 * u, line = 62 * u, mark = 22 * u;
+    float y = (h - line * page_.checks.size() - 50 * u) / 2;
+    c.text(*bold_, page_.checks_title, x, y, 23 * u, ui::kText, room);
+    y += 54 * u;
+    for (const Check& check : page_.checks) {
+        // A ring, filled and ticked once it is there.
+        const float cy = y + 2 * u, t = 2 * u;
+        c.rect(x, cy - mark / 2, mark, mark, check.done ? kGood : ui::kFaint, mark / 2);
+        if (!check.done) {
+            c.rect(x + t, cy - mark / 2 + t, mark - 2 * t, mark - 2 * t, ui::kSide, mark / 2);
+        } else {
+            const float dot = 2.6f * u;
+            const auto stroke = [&](float x0, float y0, float x1, float y1) {
+                for (int i = 0; i <= 24; ++i)
+                    c.rect(x + (x0 + (x1 - x0) * i / 24) * mark - dot / 2,
+                           cy + (y0 + (y1 - y0) * i / 24 - 0.5f) * mark - dot / 2, dot, dot,
+                           ui::kSide, dot / 2);
+            };
+            stroke(0.28f, 0.53f, 0.44f, 0.68f);
+            stroke(0.44f, 0.68f, 0.73f, 0.35f);
+        }
+        const float tx = x + mark + 16 * u, tr = room - mark - 16 * u;
+        c.text(*bold_, check.label, tx, y - 9 * u, 20 * u, ui::kText, tr);
+        c.text(*regular_, check.detail, tx, y + 14 * u, 17 * u,
+               check.done ? kGood : ui::kDim, tr);
+        y += line;
+    }
+}
+
 const std::vector<uint32_t>& Menu::render(int w, int h) {
     dirty_ = false;
     surface_.assign(static_cast<size_t>(w) * h, 0xFF101217u);
@@ -169,12 +202,16 @@ const std::vector<uint32_t>& Menu::render(int w, int h) {
     const float u = std::min(w / 1100.0f, h / 700.0f);
     const float panel = std::max(w * 0.5f, 560 * u);
     const float beside = w - panel, margin = 28 * u;
+    const bool checks = !page_.checks.empty();
+    // With nothing to show beside it the page is in the middle.
+    const bool alone = !checks && !page_.gallery && picture_.empty();
+    const float left = alone ? beside / 2 : 0;
     // Whole, over itself large and dark; else it fills the space.
     const float pw = beside - 2 * margin,
                 ph = picture_.empty() ? pw * 9 / 16
                                       : std::min(pw * picture_h_ / picture_w_, h - 160 * u),
                 py = (h - ph) / 2;
-    if (!picture_.empty())
+    if (!picture_.empty() && !checks)
         c.picture(picture_, picture_w_, picture_h_, panel, 0, beside, static_cast<float>(h),
                   page_.gallery ? 0.18f : 0.8f);
     if (page_.gallery) {
@@ -189,9 +226,10 @@ const std::vector<uint32_t>& Menu::render(int w, int h) {
         c.text(*bold_, caption_, panel + (beside - std::min(bold_->measure(caption_, 21 * u), pw)) / 2,
                py + ph + 30 * u, 21 * u, ui::kText, pw);
     }
-    c.rect(0, 0, panel, static_cast<float>(h), 0xFF171A20u);
+    c.rect(0, 0, alone ? static_cast<float>(w) : panel, static_cast<float>(h), 0xFF171A20u);
+    if (checks) draw_checks(c, panel, beside, h, u);
 
-    const float x = 44 * u, room = panel - 88 * u;
+    const float x = left + 44 * u, room = panel - 88 * u;
     float y = 62 * u;
     c.text(*bold_, page_.title, x, y, 34 * u, ui::kText, room);
     y += 42 * u;
@@ -268,7 +306,7 @@ const std::vector<uint32_t>& Menu::render(int w, int h) {
         else hx += c.key_cap(*bold_, key, hx, hy, 16 * u);
         hx = c.text(*regular_, what, hx + 7 * u, hy, 16 * u, ui::kDim) + 24 * u;
     }
-    if (!page_.gallery && !picture_.empty() && !caption_.empty()) {
+    if (!page_.gallery && !checks && !picture_.empty() && !caption_.empty()) {
         const float tw = regular_->measure(caption_, 18 * u);
         c.rect(panel + 20 * u, h - 56 * u, tw + 28 * u, 36 * u, 0xC0101217u, 6 * u);
         c.text(*regular_, caption_, panel + 34 * u, h - 38 * u, 18 * u, ui::kText);
