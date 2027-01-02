@@ -542,6 +542,7 @@ int main(int argc, char** argv) {
     std::string cli_save_state_on_exit;
     std::string cli_load_state;
     bool cli_continue = false;
+    std::string cli_continue_from;
     uint64_t budget = 4000000ull;
     bool serve = false;
     bool interactive = false;
@@ -826,6 +827,8 @@ int main(int argc, char** argv) {
             frontend_options.screenshot_dir = argv[++i];
         } else if (a == "--continue") {
             cli_continue = true;
+        } else if (a == "--continue-from" && i + 1 < argc) {
+            cli_continue_from = argv[++i];
         } else if (a == "--save-state-on-exit" && i + 1 < argc) {
             cli_save_state_on_exit = argv[++i];
         } else if (a == "--help" || a == "-h") {
@@ -905,7 +908,7 @@ int main(int argc, char** argv) {
                 "[--live-overlay-activation-delay-ms N] "
                 "[--live-overlay-auto-delay-ms N] "
                 "[--live-overlay-auto-cooldown-ms N] "
-                "[--savestate-dir DIR] [--load-state FILE] [--continue] [--screenshot-dir DIR] "
+                "[--savestate-dir DIR] [--load-state FILE] [--continue] [--continue-from FILE] [--screenshot-dir DIR] "
                 "[--save-state-on-exit FILE] "
                 "[--force-tier3 | NDS_FORCE_TIER3=1]\n",
                 argv[0]);
@@ -2143,7 +2146,7 @@ int main(int argc, char** argv) {
 #endif
     }
 #endif
-    if ((!cli_savestate_dir.empty() || !cli_load_state.empty() ||
+    if ((!cli_savestate_dir.empty() || !cli_load_state.empty() || !cli_continue_from.empty() ||
          !cli_save_state_on_exit.empty()) &&
         !rom_sha1.empty()) {
         if (!cli_savestate_dir.empty())
@@ -2151,6 +2154,7 @@ int main(int argc, char** argv) {
                 (std::filesystem::path(cli_savestate_dir) / rom_sha1).string();
         frontend_options.startup_state_path = cli_load_state;
         frontend_options.continue_autosave = cli_continue;
+        frontend_options.continue_state_path = cli_continue_from;
         frontend_options.exit_state_path = cli_save_state_on_exit;
         // Measurement escape hatch: savestate identity is build-exact
         // (savestate.cpp load refuses any other build id), which is right for

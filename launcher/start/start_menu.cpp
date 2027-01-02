@@ -57,6 +57,13 @@ void Menu::move(int by) {
 void Menu::input(Input in) {
     if (in == Input::Up) move(-1);
     if (in == Input::Down) move(1);
+    if (in == Input::PageUp || in == Input::PageDown) {
+        // To the list's ends, not around them.
+        const int n = static_cast<int>(page_.items.size()), from = selected_;
+        const int by = in == Input::PageUp ? -1 : 1;
+        for (int i = 0; i < shown_ && selected_ + by >= 0 && selected_ + by < n; ++i) move(by);
+        if ((selected_ - from) * by < 0) selected_ = from;
+    }
     if (in == Input::Back) action_ = kBack;
     if (in == Input::Accept && selected_ < static_cast<int>(page_.items.size()) &&
         page_.items[selected_].enabled)
@@ -161,9 +168,27 @@ const std::vector<uint32_t>& Menu::render(int w, int h) {
     // One unit is a pixel of a window 1100 x 700.
     const float u = std::min(w / 1100.0f, h / 700.0f);
     const float panel = std::max(w * 0.5f, 560 * u);
+    const float beside = w - panel, margin = 28 * u;
+    // Whole, over itself large and dark; else it fills the space.
+    const float pw = beside - 2 * margin,
+                ph = picture_.empty() ? pw * 9 / 16
+                                      : std::min(pw * picture_h_ / picture_w_, h - 160 * u),
+                py = (h - ph) / 2;
     if (!picture_.empty())
-        c.picture(picture_, picture_w_, picture_h_, panel, 0, w - panel, static_cast<float>(h),
-                  0.8f);
+        c.picture(picture_, picture_w_, picture_h_, panel, 0, beside, static_cast<float>(h),
+                  page_.gallery ? 0.18f : 0.8f);
+    if (page_.gallery) {
+        if (picture_.empty()) {
+            c.rect(panel + margin, py, pw, ph, ui::kEmpty, 6 * u);
+            const std::string none = "No picture until it is played once";
+            c.text(*regular_, none, panel + (beside - regular_->measure(none, 18 * u)) / 2,
+                   h / 2.0f, 18 * u, ui::kDim);
+        } else {
+            c.picture(picture_, picture_w_, picture_h_, panel + margin, py, pw, ph, 1.0f);
+        }
+        c.text(*bold_, caption_, panel + (beside - std::min(bold_->measure(caption_, 21 * u), pw)) / 2,
+               py + ph + 30 * u, 21 * u, ui::kText, pw);
+    }
     c.rect(0, 0, panel, static_cast<float>(h), 0xFF171A20u);
 
     const float x = 44 * u, room = panel - 88 * u;
@@ -202,7 +227,10 @@ const std::vector<uint32_t>& Menu::render(int w, int h) {
                                      [](const Item& i) { return !i.detail.empty(); });
     // A little closer when that shows them all; else room to say how many more.
     float line = (details ? 70 : 54) * u;
-    if (n * line > end - y) line = std::max((end - y) / std::max(n, 1), (details ? 60 : 48) * u);
+    if (n * line > end - y) {
+        const float fits = (end - y) / n;
+        line = fits >= (details ? 54 : 48) * u ? fits : (details ? 60 : 48) * u;
+    }
     const bool all = n * line <= end - y + 1;
     shown_ = all ? std::max(n, 1) : std::max(1, static_cast<int>((end - y - 16 * u) / line));
     scroll_ = std::clamp(scroll_, 0, std::max(0, n - shown_));
@@ -240,7 +268,7 @@ const std::vector<uint32_t>& Menu::render(int w, int h) {
         else hx += c.key_cap(*bold_, key, hx, hy, 16 * u);
         hx = c.text(*regular_, what, hx + 7 * u, hy, 16 * u, ui::kDim) + 24 * u;
     }
-    if (!picture_.empty() && !caption_.empty()) {
+    if (!page_.gallery && !picture_.empty() && !caption_.empty()) {
         const float tw = regular_->measure(caption_, 18 * u);
         c.rect(panel + 20 * u, h - 56 * u, tw + 28 * u, 36 * u, 0xC0101217u, 6 * u);
         c.text(*regular_, caption_, panel + 34 * u, h - 38 * u, 18 * u, ui::kText);

@@ -154,7 +154,12 @@ bool nds_savestate_slot_write_label(const std::string& directory, unsigned slot,
     if (path.empty()) return false;
     std::error_code ec;
     std::filesystem::create_directories(directory, ec);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    return nds_savestate_write_label(path, label);
+}
+
+bool nds_savestate_write_label(const std::filesystem::path& file,
+                               const NdsSavestateSlotLabel& label) {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
     std::string title = label.title;
     for (char& c : title)
         if (c == '\n' || c == '\r') c = ' ';
@@ -188,6 +193,43 @@ bool nds_savestate_slot_remove(const std::string& directory, unsigned slot) {
     std::filesystem::remove(slot_sidecar(directory, slot, ".txt"), ec);
     std::filesystem::remove(slot_sidecar(directory, slot, ".png"), ec);
     return removed;
+}
+
+namespace {
+// A state with its label and picture, over the one there.
+bool copy_slot(const std::string& directory, unsigned from, unsigned to) {
+    nds_savestate_slot_remove(directory, to);
+    bool kept = true;
+    for (const char* extension : {".nss", ".txt", ".png"}) {
+        std::error_code ec;
+        std::filesystem::copy_file(slot_sidecar(directory, from, extension),
+                                   slot_sidecar(directory, to, extension),
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec && std::string(extension) == ".nss") kept = false;
+    }
+    return kept;
+}
+}  // namespace
+
+unsigned nds_savestate_slot_of(const std::string& directory, const std::string& file) {
+    auto is = [&](unsigned slot) {
+        std::string ignored;
+        std::error_code ec;
+        const std::string path = nds_savestate_slot_path(directory, slot, &ignored);
+        return !path.empty() && std::filesystem::equivalent(path, file, ec) && !ec;
+    };
+    for (unsigned n = 1; n <= NDS_SAVESTATE_SLOT_COUNT; ++n)
+        if (is(n)) return n;
+    for (unsigned n = NDS_SAVESTATE_SLOT_AUTO; n <= NDS_SAVESTATE_SLOT_RETURN; ++n)
+        if (is(n)) return n;
+    for (unsigned n = 1; n <= NDS_SAVESTATE_CHAPTER_COUNT; ++n)
+        if (is(NDS_SAVESTATE_SLOT_CHAPTERS + n)) return NDS_SAVESTATE_SLOT_CHAPTERS + n;
+    return 0;
+}
+
+bool nds_savestate_slot_leave_autosave(const std::string& directory) {
+    return !nds_savestate_slot_metadata(directory, NDS_SAVESTATE_SLOT_AUTO).exists ||
+           copy_slot(directory, NDS_SAVESTATE_SLOT_AUTO, NDS_SAVESTATE_SLOT_UNDO);
 }
 
 void nds_savestate_slot_keep_autosave(const std::string& directory) {
@@ -233,17 +275,7 @@ bool NdsChapterReplay::keep_autosave() const {
     if (!nds_savestate_slot_metadata(directory_, NDS_SAVESTATE_SLOT_AUTO).exists ||
         nds_savestate_slot_read_label(directory_, NDS_SAVESTATE_SLOT_AUTO).replay)
         return true;
-    nds_savestate_slot_remove(directory_, NDS_SAVESTATE_SLOT_RETURN);
-    bool kept = true;
-    for (const char* extension : {".nss", ".txt", ".png"}) {
-        std::error_code ec;
-        std::filesystem::copy_file(
-            slot_sidecar(directory_, NDS_SAVESTATE_SLOT_AUTO, extension),
-            slot_sidecar(directory_, NDS_SAVESTATE_SLOT_RETURN, extension),
-            std::filesystem::copy_options::overwrite_existing, ec);
-        if (ec && std::string(extension) == ".nss") kept = false;
-    }
-    return kept;
+    return copy_slot(directory_, NDS_SAVESTATE_SLOT_AUTO, NDS_SAVESTATE_SLOT_RETURN);
 }
 
 bool NdsAutosaveClock::due(uint64_t frame, const std::string& place, unsigned minutes) {

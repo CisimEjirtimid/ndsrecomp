@@ -5172,7 +5172,50 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             after_state_load();
         }
     }
-    if (options.continue_autosave && options.startup_state_path.empty() &&
+    // A state without a picture (an older program's, or put there by hand)
+    // gets one, and the title plugin's words, once it has run a little.
+    std::filesystem::path bare_state;
+    int bare_frames = 0;
+    auto note_bare_state = [&](const std::filesystem::path& state) {
+        std::error_code ec;
+        bare_state.clear();
+        if (std::filesystem::exists(std::filesystem::path(state).replace_extension(".png"), ec))
+            return;
+        bare_state = state;
+        bare_frames = 45;
+    };
+    auto slot_file = [&](unsigned slot) {
+        std::string ignored;
+        return nds_savestate_slot_path(options.savestate_directory, slot, &ignored);
+    };
+    if (!options.continue_state_path.empty() && options.startup_state_path.empty()) {
+        // As from the menu on the title screen: what the next autosaves would
+        // replace is kept first.
+        const std::string& directory = options.savestate_directory;
+        const unsigned slot = nds_savestate_slot_of(directory, options.continue_state_path);
+        std::string error;
+        bool ok = true;
+        if (nds_savestate_slot_is_chapter(slot)) ok = replay.keep_autosave();
+        else if (slot != NDS_SAVESTATE_SLOT_AUTO && slot != NDS_SAVESTATE_SLOT_UNDO &&
+                 !directory.empty())
+            ok = nds_savestate_slot_leave_autosave(directory);
+        if (!ok) error = "the autosave could not be kept";
+        ok = ok && nds_savestate_check_eligibility(&error) &&
+             nds_savestate_load_core(options.continue_state_path,
+                                     {options.savestate_build_id, options.savestate_rom_sha1},
+                                     &error, {true, true});
+        std::fprintf(stderr, "[savestate] continue from %s: %s\n",
+                     options.continue_state_path.c_str(), ok ? "done" : error.c_str());
+        if (ok) {
+            nds_savestate_reset_host_history();
+            if (slot) replay.loaded(slot);
+            note_bare_state(options.continue_state_path);
+            after_state_load();
+        } else if (host_menu_usable(presentation)) {
+            g_host_menu->set_toast("The savestate could not be loaded: started from the title");
+            savestate_notice_until = SDL_GetPerformanceCounter() + frequency * 8u;
+        }
+    } else if (options.continue_autosave && options.startup_state_path.empty() &&
         !options.savestate_directory.empty()) {
         // The earlier one when the newest is missing or cannot be read.
         bool tried = false, loaded = false;
@@ -5331,7 +5374,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     uint64_t played_counter = SDL_GetPerformanceCounter(), autosave_looked = 0,
              replay_looked = 0;
     auto played_ticks = [&] { return static_cast<uint64_t>(played); };
-    unsigned picture_slot = 0;  // the next shot is this state's
+    std::string picture_file;  // the next shot goes there
     std::future<void> picture_job;
     NdsTitleChapter chapter_due;  // to be kept as soon as a state may be
     unsigned chapter_kept = 0;    // the slot its picture still goes to
@@ -5376,7 +5419,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                                                NDS_SAVESTATE_SLOT_AUTO,
                                                {place, options.savestate_build_id, replay.active()});
                 g_window_shot.wanted = true;
-                picture_slot = NDS_SAVESTATE_SLOT_AUTO;
+                picture_file = nds_savestate_slot_picture_path(options.savestate_directory,
+                                                               NDS_SAVESTATE_SLOT_AUTO);
                 autosave_clock.restart(played_ticks(), place);
                 std::fprintf(stderr, "[savestate] autosave: %s (%.1f ms)\n", place.c_str(),
                              1000.0 * static_cast<double>(SDL_GetPerformanceCounter() - begin) /
@@ -5389,12 +5433,11 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         autosave_clock.postpone(played_ticks());
     };
     auto write_slot_picture = [&]() {
-        const unsigned slot = std::exchange(picture_slot, 0u);
+        const std::string file = std::exchange(picture_file, {});
         if (g_window_shot.pixels.empty()) return;
         picture_job = std::async(
             std::launch::async,
-            [path = nds_savestate_slot_picture_path(options.savestate_directory, slot),
-             pixels = g_window_shot.pixels, w = g_window_shot.w, h = g_window_shot.h] {
+            [path = file, pixels = g_window_shot.pixels, w = g_window_shot.w, h = g_window_shot.h] {
                 nds_capture_write_png(path, pixels.data(), w, h);
             });
     };
@@ -5404,9 +5447,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         NdsTitleChapter asked;
         if (nds_title_plugin_take_chapter(&asked)) {
             if (!asked.title.empty()) chapter_due = asked, chapter_kept = 0;
-            else if (chapter_kept == NDS_SAVESTATE_SLOT_CHAPTERS + asked.number && !picture_slot) {
+            else if (chapter_kept == NDS_SAVESTATE_SLOT_CHAPTERS + asked.number && picture_file.empty()) {
                 g_window_shot.wanted = true;
-                picture_slot = chapter_kept;
+                picture_file = nds_savestate_slot_picture_path(options.savestate_directory,
+                                                               chapter_kept);
             }
         }
         if (!chapter_due.number || g_capture.opt.enabled || options.savestate_directory.empty() ||
@@ -5499,6 +5543,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             result = nds_savestate_slot_execute(directory, identity, command);
         } else {
             if (autosave_clock.saved_since(played_ticks(), 120)) finish_pending_save(true);
+            bare_state.clear();  // it may be this slot's
             result = nds_savestate_slot_request_save(directory, identity, command);
             if (result.success) annotate_state(command.slot);
         }
@@ -5508,6 +5553,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         if (result.success && command.action == NdsSavestateSlotAction::Load) {
             after_state_load();
             replay.loaded(command.slot);
+            note_bare_state(slot_file(command.slot));
             replay_looked = played_ticks();  // the plugin sees it a frame later
             chapter_due = {};
             chapter_kept = 0;
@@ -5586,7 +5632,17 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // The window menu holds the game, except for a few frames after a
         // change so that it shows.
         const bool held = g_frontend_paused || host_menu_open();
-        if (picture_slot && !g_window_shot.wanted) write_slot_picture();
+        if (!picture_file.empty() && !g_window_shot.wanted) write_slot_picture();
+        if (!bare_state.empty() && !held && picture_file.empty() &&
+            host_menu_usable(presentation) && --bare_frames <= 0) {
+            std::filesystem::path file = std::exchange(bare_state, {});
+            const std::string place = nds_title_plugin_describe();
+            std::error_code ec;
+            if (!place.empty() && !std::filesystem::exists(file.replace_extension(".txt"), ec))
+                nds_savestate_write_label(file, {place, {}, replay.active()});
+            picture_file = file.replace_extension(".png").string();
+            g_window_shot.wanted = true;
+        }
         serve_chapters();
 #if defined(NDS_RA_CLIENT_NAME)
         // Nothing is earned in a chapter played again: it may be from

@@ -184,6 +184,30 @@ int main(int argc, char** argv) {
     CHECK(has("--continue") && has(to_utf8(dir / "extra")) && !has("--never"));
     CHECK(l.env.size() == 3 && l.env[0].first == "PACK");
 
+    // Savestates: the slots in the menu's order; a folder of more, played
+    // apart from the profile.
+    fs::create_directories(c.states_path());
+    for (const char* f : {"chapter-02.nss", "slot10.nss", "slot02.nss", "undo.nss", "other.nss"})
+        put(c.states_path() / f, {1});
+    std::ofstream(c.states_path() / "slot02.txt") << "title=One \xC2\xB7 Bar\n";
+    const std::vector<State> states = list_states(c);
+    CHECK(states.size() == 4 && states[0].name == "Before loading" && states[2].name == "Slot 10");
+    CHECK(states[1].title == "One \xC2\xB7 Bar" && state_group(states[1]) == "One");
+    CHECK(states[1].picture.filename() == "slot02.png" && state_group(states[2]).empty());
+    CHECK(list_library(c).empty());
+    Config more = c;
+    more.library = c.states_path();
+    CHECK(list_library(more).size() == 5 && list_library(more)[1].name == "other");
+    more.apart = true;
+    more.library_env = {{"APART", "{profile}/x"}};
+    const Launch from = build_launch(more, choices, true, states[1].file);
+    const auto at = std::find(from.args.begin(), from.args.end(), "--continue-from");
+    CHECK(at != from.args.end() && at[1] == to_utf8(states[1].file));
+    CHECK(std::find(from.args.begin(), from.args.end(), "--continue") == from.args.end());
+    CHECK(more.save_path() == c.data / "library" / "a.sav" && from.env.back().first == "APART");
+    CHECK(from.env.back().second == to_utf8(c.data / "library") + "/x");
+    fs::remove_all(c.states_path());
+
     // Profiles: the files there were are the first one's.
     CHECK(c.save_path() == c.data / "a.sav" && list_profiles(c).size() == 1);
     CHECK(list_profiles(c)[0].name == "Profile 1" && new_profile_name(c) == "Profile 2");
@@ -248,6 +272,12 @@ int main(int argc, char** argv) {
         menu.input(Input::Down);
         menu.input(Input::Accept);
         CHECK(menu.take_action() == 2);
+        menu.input(Input::PageUp);
+        CHECK(menu.selected() == 2);
+        menu.input(Input::PageDown);
+        CHECK(menu.selected() == 3);
+        menu.input(Input::PageDown);
+        CHECK(menu.selected() == 3);
         menu.pointer_move(900, 10);
         menu.pointer_down();
         CHECK(menu.take_action() == 0);
