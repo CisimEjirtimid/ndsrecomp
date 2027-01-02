@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 
 #include "savestate.h"
@@ -76,6 +77,14 @@ bool nds_savestate_slot_write_label(const std::string& directory, unsigned slot,
                                     const NdsSavestateSlotLabel& label);
 NdsSavestateSlotLabel nds_savestate_slot_read_label(const std::string& directory,
                                                     unsigned slot);
+bool nds_savestate_write_label(const std::filesystem::path& file,
+                               const NdsSavestateSlotLabel& label);
+// Which slot the state `file` is; 0: none of them.
+unsigned nds_savestate_slot_of(const std::string& directory, const std::string& file);
+// The moment in the autosave is left for another state: it becomes the one
+// "before loading", as the coming autosaves would replace it. False when it
+// could not be kept; true without one.
+bool nds_savestate_slot_leave_autosave(const std::string& directory);
 // Before a new autosave: the one there becomes the earlier one, unless it is
 // too young (seconds) to be worth more than the earlier one it would replace.
 void nds_savestate_slot_keep_autosave(const std::string& directory);

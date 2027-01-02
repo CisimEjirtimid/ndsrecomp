@@ -188,6 +188,12 @@ bool read_config(const fs::path& file, Config* out, std::string* error) {
     c.save_magic = text(t["save"]["magic"]);
     c.states_dir = text(t["paths"]["states"], "states");
     c.profiles_text = text(t["profiles"]["text"]);
+    c.library = resolve(c.root, text(t["library"]["folder"]));
+    c.library_text = text(t["library"]["text"]);
+    if (const toml::table* env = t["library"]["env"].as_table())
+        for (const auto& [k, v] : *env)
+            if (auto s = v.value<std::string>())
+                c.library_env.emplace_back(std::string(k.str()), *s);
     const char* keys[kFileCount] = {"game", "bios9", "bios7", "firmware"};
     for (int i = 0; i < kFileCount; ++i)
         c.defaults[i] = resolve(c.root, text(t["defaults"][keys[i]]));
@@ -601,25 +607,69 @@ std::string file_when(const fs::path& path) {
     return format_time(std::chrono::system_clock::to_time_t(when), "%b %d %H:%M");
 }
 
+namespace {
+// `when` is empty when the file is missing.
+State read_state(const fs::path& file, std::string name) {
+    auto with = [&](const char* extension) { return fs::path(file).replace_extension(extension); };
+    State s{file, with(".png"), {}, std::move(name), file_when(file)};
+    std::ifstream f(with(".txt"), std::ios::binary);
+    for (std::string line; std::getline(f, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("title=", 0) == 0) s.title = line.substr(6);
+    }
+    return s;
+}
+}  // namespace
+
 Place last_place(const Config& config) {
-    for (const char* name : {"auto", "auto-previous"}) {
-        const fs::path base = config.states_path() / name;
-        auto with = [&](const char* extension) { return fs::path(base).concat(extension); };
-        Place p{{}, file_when(with(".nss")), with(".png")};
-        if (p.when.empty()) continue;
-        std::ifstream f(with(".txt"), std::ios::binary);
-        for (std::string line; std::getline(f, line);) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.rfind("title=", 0) == 0) p.title = line.substr(6);
-        }
-        return p;
+    for (const char* name : {"auto.nss", "auto-previous.nss"}) {
+        const State s = read_state(config.states_path() / name, {});
+        if (!s.when.empty()) return {s.title, s.when, s.picture};
     }
     return {};
 }
 
+std::vector<State> list_states(const Config& config) {
+    std::vector<State> out;
+    auto add = [&](const std::string& file, std::string name) {
+        State s = read_state(config.states_path() / (file + ".nss"), std::move(name));
+        if (!s.when.empty()) out.push_back(std::move(s));
+    };
+    auto two = [](int n) { return (n < 10 ? "0" : "") + std::to_string(n); };
+    add("auto", "Autosave");
+    add("auto-previous", "Earlier autosave");
+    add("undo", "Before loading");
+    add("return", "Your place before the replay");
+    for (int n = 1; n <= 12; ++n) add("slot" + two(n), "Slot " + std::to_string(n));
+    for (int n = 1; n <= 32; ++n) add("chapter-" + two(n), "Start of a chapter");
+    return out;
+}
+
+std::vector<State> list_library(const Config& config) {
+    std::vector<State> out;
+    std::error_code ec;
+    if (config.library.empty()) return out;
+    for (fs::directory_iterator it(config.library, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path& p = it->path();
+        if (p.extension() == ".nss" || p.extension() == ".state")
+            out.push_back(read_state(p, to_utf8(p.stem())));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const State& a, const State& b) { return a.name < b.name; });
+    return out;
+}
+
+std::string state_group(const State& state) {
+    const size_t at = state.title.find("\xC2\xB7");
+    std::string s = state.title.substr(0, at);
+    while (!s.empty() && s.back() == ' ') s.pop_back();
+    return s;
+}
+
 std::string now_stamp() { return format_time(std::time(nullptr), "%Y%m%d-%H%M%S"); }
 
-Launch build_launch(const Config& c, const Choices& choices, bool resume) {
+Launch build_launch(const Config& c, const Choices& choices, bool resume,
+                    const fs::path& state) {
     Launch l;
     l.log = c.work / from_utf8("play-" + now_stamp() + ".log");
     l.args = {to_utf8(c.data),
@@ -630,7 +680,8 @@ Launch build_launch(const Config& c, const Choices& choices, bool resume) {
               "--firmware-path", to_utf8(choices.paths[kFirmware]),
               "--save-path", to_utf8(c.save_path()),
               "--savestate-dir", to_utf8(c.profile_dir() / from_utf8(c.states_dir))};
-    if (resume) l.args.push_back("--continue");
+    if (!state.empty()) l.args.insert(l.args.end(), {"--continue-from", to_utf8(state)});
+    else if (resume) l.args.push_back("--continue");
     std::error_code ec;
     for (const Option& o : c.options) {
         std::string path;
@@ -644,6 +695,8 @@ Launch build_launch(const Config& c, const Choices& choices, bool resume) {
         for (const auto& [k, v] : o.env)
             l.env.emplace_back(k, expand(c, replace_all(v, "{path}", path)));
     }
+    if (c.apart)
+        for (const auto& [k, v] : c.library_env) l.env.emplace_back(k, expand(c, v));
     return l;
 }
 

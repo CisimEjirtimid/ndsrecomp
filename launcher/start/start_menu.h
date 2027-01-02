@@ -30,6 +30,7 @@ struct Page {
     std::vector<Item> items;
     std::string note;      // at the bottom
     Item::Tone text_tone = Item::Plain;
+    bool gallery = false;  // the picture is the selected item's, shown whole
     // A line to type, above the items. `replace`: typing starts it anew.
     bool entry = false, replace = false;
     bool secret = false;   // shown as dots, any letter taken
@@ -37,7 +38,7 @@ struct Page {
     std::string value;
 };
 
-enum class Input { Up, Down, Accept, Back };
+enum class Input { Up, Down, PageUp, PageDown, Accept, Back };
 
 class Menu {
 public:
@@ -64,6 +65,10 @@ public:
     // The item chosen since the last call (kBack: back); 0: none.
     int take_action();
 
+    // The id of the item selected; 0: none.
+    int selected() const {
+        return page_.items.empty() ? 0 : page_.items[selected_].id;
+    }
     bool dirty() const { return dirty_; }
     // The whole window, 0xAARRGGBB.
     const std::vector<uint32_t>& render(int w, int h);

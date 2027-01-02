@@ -388,6 +388,9 @@ struct NdsFrontendOptions {
     // Start from the autosave when there is one; a player's session: the
     // cartridge save on disk stays the live one, unlike startup_state_path.
     bool continue_autosave = false;
+    // The same from this state (--continue-from): one of the player's slots
+    // or any other file. Empty: none.
+    std::string continue_state_path;
     // A savestate file to write when the window closes (--save-state-on-exit).
     // Empty: none.
     std::string exit_state_path;

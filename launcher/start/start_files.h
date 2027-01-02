@@ -44,6 +44,10 @@ struct Config {
     std::vector<Option> options;
     std::array<fs::path, 4> defaults;  // where the files are, until chosen
     std::string profiles_text;  // what the title says about its profiles
+    // A folder of more savestates to look around in (docs/start_window.md).
+    fs::path library;
+    std::string library_text;
+    std::vector<std::pair<std::string, std::string>> library_env;
 
     // The profile in use (Choices::profile). The first one's files lie in
     // `data` itself, the others' in a numbered folder each: a name can have
@@ -52,7 +56,9 @@ struct Config {
     fs::path profile_dir(int id) const {
         return id <= 1 ? data : data / "profiles" / std::to_string(id);
     }
-    fs::path profile_dir() const { return profile_dir(profile); }
+    // A game from `library` is played apart, on files of its own.
+    bool apart = false;
+    fs::path profile_dir() const { return apart ? data / "library" : profile_dir(profile); }
     fs::path save_path() const { return profile_dir() / from_utf8(save_name); }
     fs::path backup_dir() const { return profile_dir() / "backups"; }
     // The savestates of this game (the runner keeps a folder per ROM).
@@ -140,6 +146,20 @@ struct Place {
     fs::path picture;
 };
 Place last_place(const Config& config);
+
+// A savestate to start from.
+struct State {
+    fs::path file, picture;  // the picture may be missing
+    std::string title;       // the title plugin's words; may be empty
+    std::string name;        // "Slot 3"; in the library the file's
+    std::string when;
+};
+// Those of the profile in use, in the order of the game's own menu.
+std::vector<State> list_states(const Config& config);
+// Those in `library`, by name; and the part of its words they are sorted
+// under ("Chapter 3" of "Chapter 3 \u00b7 Lobby"; empty: none).
+std::vector<State> list_library(const Config& config);
+std::string state_group(const State& state);
 std::string now_stamp();  // 20261225-182200
 
 struct Launch {
@@ -147,7 +167,8 @@ struct Launch {
     std::vector<std::pair<std::string, std::string>> env;
     fs::path log;
 };
-Launch build_launch(const Config& config, const Choices& choices, bool resume);
+Launch build_launch(const Config& config, const Choices& choices, bool resume,
+                    const fs::path& state = {});
 // One Windows command line argument, quoted for the C runtime's parser.
 std::string quote_argument(const std::string& argument);
 // Why the runner stopped, from the end of its log; empty when it says nothing.

@@ -187,6 +187,17 @@ bool chapters(const std::filesystem::path& root) {
     replay.loaded(kFirst);
     replay.loaded(NDS_SAVESTATE_SLOT_RETURN);
     ok &= expect(!replay.active(), "back in the player's own game");
+    put(NDS_SAVESTATE_SLOT_AUTO, "mine", false);
+    ok &= expect(nds_savestate_slot_leave_autosave(dir) &&
+                 get(NDS_SAVESTATE_SLOT_UNDO) == "mine" && get(NDS_SAVESTATE_SLOT_AUTO) == "mine",
+                 "the autosave left for another state is kept");
+    auto slot_of = [&](unsigned slot) {
+        std::string ignored;
+        return nds_savestate_slot_of(dir, nds_savestate_slot_path(dir, slot, &ignored));
+    };
+    ok &= expect(slot_of(NDS_SAVESTATE_SLOT_UNDO) == NDS_SAVESTATE_SLOT_UNDO &&
+                 slot_of(kFirst) == kFirst && slot_of(9) == 0 && nds_savestate_slot_of(dir, "x") == 0,
+                 "a slot is known by its file");
     return ok;
 }
 

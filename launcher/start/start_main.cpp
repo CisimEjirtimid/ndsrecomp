@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -202,6 +203,9 @@ enum Action {
     kRestore = 200,  // + backup
     kProfile = 300,  // + its number
     kGame = 100000,  // + its index
+    kStates = 200000, kLibrary,  // the savestates pages
+    kState = 300000,   // + its index in the page's list
+    kGroup = 400000,   // + its index
 };
 
 class App {
@@ -209,13 +213,18 @@ public:
     int run(const fs::path& config_path);
 
 private:
-    enum class View { Games, Home, Files, Save, Profiles, Name, Delete, Message,
+    enum class View { Games, Home, States, Library, Group, Files, Save, Profiles, Name, Delete, Message,
                       Retro, RetroUser, RetroPassword, RetroWait };
 
     void use_game(int index);
     void check_files();
     void show_games();
     void show_home(bool keep = false);
+    void show_states();
+    void show_library();
+    void show_group(int index);
+    void add_states(Page* page);
+    void show_state_picture();
     void show_files(bool keep = false);
     void show_save(bool keep = false);
     void show_profiles(bool keep = false);
@@ -244,7 +253,7 @@ private:
     void take_paths(const std::vector<std::string>& paths);
     bool take_file(File file, const fs::path& path);
     int take_other_game(const fs::path& path);
-    void play(bool resume);
+    void play(bool resume, const fs::path& state = {}, bool apart = false);
     void choose(int purpose);
     void handle(const SDL_Event& event);
     void draw();
@@ -259,6 +268,9 @@ private:
     Choices choices_;
     std::array<FileState, kFileCount> states_;
     std::vector<Backup> backups_;
+    std::vector<State> shown_states_;  // the page's
+    std::vector<std::string> groups_;  // of the library
+    int group_ = 0, pictured_ = 0;
     std::string save_note_, profile_note_;
     int naming_ = 0;  // what the name being typed is for
     bool save_ok_ = true;
@@ -358,6 +370,12 @@ void App::show_home(bool keep) {
     if (!when.empty())
         p.items.push_back({kContinue, "Continue", (title.empty() ? "" : title + "  \xC2\xB7  ") + when,
                            Item::Plain, ok});
+    const size_t states = list_states(config_).size();
+    if (states || !list_library(config_).empty())
+        p.items.push_back({kStates, "Savestates",
+                           states ? std::to_string(states) + " in total"
+                                  : "Start from one of them",
+                           Item::Plain, ok});
     p.items.push_back({kPlay, "Play from the title", "Then CONTINUE loads the game's own save",
                        Item::Plain, ok});
     p.items.push_back({kProfiles, "Profile", profile_name(config_, config_.profile), Item::Plain,
@@ -380,6 +398,86 @@ void App::show_home(bool keep) {
     p.items.push_back({kQuit, "Quit", "", Item::Plain, true});
     p.note = "In the game, Esc opens the settings, the controls and the savestates.";
     menu_.set_page(std::move(p), keep);
+}
+
+void App::add_states(Page* page) {
+    pictured_ = 0;
+    for (size_t i = 0; i < shown_states_.size(); ++i) {
+        const State& s = shown_states_[i];
+        const bool library = view_ == View::Group;
+        std::string label = s.title.empty() ? s.name : s.title;
+        // Its group is the page's title.
+        if (const size_t at = label.find("\xC2\xB7"); library && at != std::string::npos)
+            label = label.substr(label.find_first_not_of(' ', at + 2));
+        page->items.push_back({kState + static_cast<int>(i), label,
+                               library ? s.name : (s.title.empty() ? "" : s.name + "  \xC2\xB7  ") + s.when, Item::Plain,
+                               true});
+    }
+}
+
+void App::show_states() {
+    view_ = View::States;
+    shown_states_ = list_states(config_);
+    Page p;
+    p.title = "Savestates";
+    if (list_profiles(config_).size() > 1)
+        p.title += " of " + profile_name(config_, config_.profile);
+    p.text = shown_states_.empty() ? "None yet: in the game, Shift and F1 to F12 keep one each."
+                                   : "Start from one of them.";
+    p.gallery = !shown_states_.empty();
+    add_states(&p);
+    if (const size_t n = list_library(config_).size())
+        p.items.push_back({kLibrary, "More savestates", std::to_string(n) + " to look around in",
+                           Item::Plain, true});
+    p.items.push_back({kHome, "Done", "", Item::Plain, true});
+    menu_.set_page(std::move(p));
+}
+
+void App::show_library() {
+    view_ = View::Library;
+    menu_.set_picture({}, 0, 0, {});
+    std::map<std::string, int> count;
+    for (const State& s : list_library(config_)) ++count[state_group(s)];
+    groups_.clear();
+    Page p;
+    p.title = "More savestates";
+    p.text = config_.library_text;
+    for (const auto& [name, n] : count)
+        if (!name.empty()) groups_.push_back(name);
+    if (count.count("")) groups_.push_back("");
+    for (size_t i = 0; i < groups_.size(); ++i)
+        p.items.push_back({kGroup + static_cast<int>(i), groups_[i].empty() ? "Others" : groups_[i],
+                           std::to_string(count[groups_[i]]) +
+                               (count[groups_[i]] == 1 ? " savestate" : " savestates"), Item::Plain, true});
+    p.items.push_back({kHome, "Done", "", Item::Plain, true});
+    menu_.set_page(std::move(p));
+}
+
+void App::show_group(int index) {
+    view_ = View::Group;
+    group_ = index;
+    const std::string group = groups_[static_cast<size_t>(index)];
+    shown_states_.clear();
+    for (State& s : list_library(config_))
+        if (state_group(s) == group) shown_states_.push_back(std::move(s));
+    Page p;
+    p.title = group.empty() ? "Others" : group;
+    p.gallery = !shown_states_.empty();
+    add_states(&p);
+    p.items.push_back({kHome, "Done", "", Item::Plain, true});
+    menu_.set_page(std::move(p));
+}
+
+// The selected state's, beside the list.
+void App::show_state_picture() {
+    if (view_ != View::States && view_ != View::Group) return;
+    const int id = menu_.selected(), i = id - kState;
+    if (id == pictured_ || i < 0 || i >= static_cast<int>(shown_states_.size())) return;
+    pictured_ = id;
+    const State& s = shown_states_[static_cast<size_t>(i)];
+    int w = 0, h = 0;
+    std::vector<uint32_t> picture = ui::read_picture(s.picture.string(), &w, &h);
+    menu_.set_picture(std::move(picture), w, h, s.title.empty() ? s.name : s.title);
 }
 
 void App::show_files(bool keep) {
@@ -598,6 +696,9 @@ void App::go_back() {
     else if (view_ == View::Message && message_back_ == View::Files) show_files();
     else if (view_ == View::Message && message_back_ == View::Save) show_save();
     else if (view_ == View::Name || view_ == View::Delete) show_profiles();
+    else if (view_ == View::Library) show_states();
+    else if (view_ == View::Group) show_library();
+    else if (view_ == View::Message && message_back_ == View::States) show_states();
     else show_home();
 }
 
@@ -713,6 +814,12 @@ void App::take_paths(const std::vector<std::string>& paths) {
 
 void App::act(int action) {
     if (action == Menu::kBack) return go_back();
+    if (action >= kGroup) return show_group(action - kGroup);
+    if (action >= kState)
+        return play(true, shown_states_[static_cast<size_t>(action - kState)].file,
+                    view_ == View::Group);
+    if (action == kStates) return show_states();
+    if (action == kLibrary) return show_library();
     if (action >= kGame) {
         use_game(action - kGame);
         return ready() ? show_home() : show_files();
@@ -772,7 +879,7 @@ void App::act(int action) {
     }
 }
 
-void App::play(bool resume) {
+void App::play(bool resume, const fs::path& state, bool apart) {
     check_files();
     if (!ready()) return show_files();
     std::error_code ec;
@@ -780,12 +887,20 @@ void App::play(bool resume) {
         return show_message("The game is not built",
                             "Missing: " + to_utf8(config_.runner), true, View::Home);
     std::string error;
-    if (!back_up_save(config_, &error)) return show_message("Not started", error, true, View::Home);
+    Config config = config_;
+    config.apart = apart;
+    if (apart) {  // on a copy of the save, the first time
+        fs::create_directories(config.profile_dir(), ec);
+        if (!fs::exists(config.save_path(), ec))
+            fs::copy_file(config_.save_path(), config.save_path(), ec);
+    } else if (!back_up_save(config_, &error)) {
+        return show_message("Not started", error, true, View::Home);
+    }
     fs::create_directories(config_.work, ec);
     for (const fs::path& d : config_.make_dirs) fs::create_directories(d, ec);
-    Launch launch = build_launch(config_, choices_, resume);
+    Launch launch = build_launch(config, choices_, resume, state);
 #if defined(NDS_RA_CLIENT_NAME)
-    if (fs::exists(retro_file(), ec))
+    if (!apart && fs::exists(retro_file(), ec))
         launch.args.insert(launch.args.end(), {"--retroachievements", to_utf8(retro_file())});
 #endif
     last_log_ = launch.log;
@@ -880,6 +995,8 @@ void App::handle(const SDL_Event& e) {
         switch (e.key.key) {
         case SDLK_UP: case SDLK_W: menu_.input(Input::Up); break;
         case SDLK_DOWN: case SDLK_S: case SDLK_TAB: menu_.input(Input::Down); break;
+        case SDLK_PAGEUP: menu_.input(Input::PageUp); break;
+        case SDLK_PAGEDOWN: menu_.input(Input::PageDown); break;
         case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE:
             if (!e.key.repeat) menu_.input(Input::Accept);
             break;
@@ -898,6 +1015,8 @@ void App::handle(const SDL_Event& e) {
         switch (e.gbutton.button) {
         case SDL_GAMEPAD_BUTTON_DPAD_UP: menu_.input(Input::Up); break;
         case SDL_GAMEPAD_BUTTON_DPAD_DOWN: menu_.input(Input::Down); break;
+        case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: menu_.input(Input::PageUp); break;
+        case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: menu_.input(Input::PageDown); break;
         case SDL_GAMEPAD_BUTTON_SOUTH: case SDL_GAMEPAD_BUTTON_START:
             menu_.input(Input::Accept);
             break;
@@ -1003,6 +1122,7 @@ int App::run(const fs::path& config_path) {
 #if defined(NDS_RA_CLIENT_NAME)
         retro_poll();
 #endif
+        show_state_picture();
         if (!quit_ && (redraw || menu_.dirty())) draw();
         redraw = false;
     }

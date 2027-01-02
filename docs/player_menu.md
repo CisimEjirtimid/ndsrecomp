@@ -61,7 +61,11 @@ title screen, in the menu, or without input since the last one. The machine
 is copied between two frames (about 8 ms) and written by a thread of its
 own, aside and then swapped in, so a crash never leaves half a file. The
 autosave before the current one is kept as `auto-previous` ("Earlier
-autosave"). `--continue` starts from the newest that loads.
+autosave"). `--continue` starts from the newest that loads, `--continue-from
+FILE` from any state, which the start window uses for its Savestates page.
+
+A state without a picture (an older build's, or a file put there by hand)
+gets one, and its words, soon after it is first loaded.
 
 ### Chapters
 
@@ -74,7 +78,7 @@ autosave) and leads the page while a replay goes on, also in later sessions
 never `return`; once it passes the last chapter kept, it is the player's
 game. `NdsChapterReplay` in `savestate_slots.h` holds these rules.
 
-The player's loads (keys, menu, `--continue`) take states of other builds as
+The player's loads (keys, menu, `--continue`, `--continue-from`) take states of other builds as
 long as their sections still fit; `--load-state` and the debug server want
 the exact build.
 

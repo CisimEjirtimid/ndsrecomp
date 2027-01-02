@@ -10,6 +10,9 @@ its config. SDL3 builds only.
 - **Continue** starts from the last autosave, made while playing and when the
   game is closed;
   **Start from the title** boots normally.
+- **Savestates**: every state kept, each with its picture, place and time, to
+  start from. The autosave is kept as "Before loading" first. Page Up and
+  Down (a pad's shoulder buttons) go through a long list.
 - **Save file**: import a save from another program (raw, DeSmuME's `.dsv`,
   or padded to a larger flash card size), copy the one in use, or bring back
   a backup. The save is copied to `<data>/backups/` before every start and
@@ -64,6 +67,11 @@ magic = "ABCD"      # a save's first bytes, when they are fixed
 [profiles]
 text = ""           # what the profiles page says is each one's own
 
+[library]           # savestates from elsewhere, e.g. of a test run
+folder = ""         # .nss or .state files; nothing there: not offered
+text = ""           # over the list
+env = {}            # as an option's, for a game started from one of them
+
 [defaults]          # where the files are until the player chooses
 game = ""
 bios9 = ""
@@ -76,11 +84,15 @@ args = ["--texture-pack", "{path}"]
 env = { NAME = "{path}" }
 ```
 
+The library's states are sorted by the title plugin's words for them, up to a
+` · `. A game started from one is played apart: its `{profile}` is
+`<data>/library/`, with a copy of the save, and RetroAchievements are off.
+
 `args`, `env` and `if_exists` also take `{root}` (the config's folder),
 `{data}`, `{profile}` (the folder of the profile in use) and `{time}`
 (`20261225-182200`). A file the title keeps per playthrough is written as
 `"{profile}/name"`: that is also what a copy of a profile takes along. The files, `--save-path`,
-`--savestate-dir` and `--continue` are passed by the window itself.
+`--savestate-dir`, `--continue` and `--continue-from` are passed by the window itself.
 
 ## Several games
 
