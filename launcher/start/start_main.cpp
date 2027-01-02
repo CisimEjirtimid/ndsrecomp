@@ -373,7 +373,7 @@ void App::show_home(bool keep) {
     const size_t states = list_states(config_).size();
     if (states || !list_library(config_).empty())
         p.items.push_back({kStates, "Savestates",
-                           states ? "Start from any of the " + std::to_string(states) + " kept"
+                           states ? std::to_string(states) + " in total"
                                   : "Start from one of them",
                            Item::Plain, ok});
     p.items.push_back({kPlay, "Play from the title", "Then CONTINUE loads the game's own save",
